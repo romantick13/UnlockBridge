@@ -71,3 +71,4 @@ tests/out/
 # (граф генерится python_graph_builder.py — публичная версия в ARCHITECTURE.md)
 mcpbridge/docs/
 
+commitmsg.txt
