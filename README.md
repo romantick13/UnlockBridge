@@ -2,7 +2,7 @@ UnlockBridge
 
     Give any browser AI safe, human-approved access to your local files.No API keys. No cloud. No copied prompts. The model proposes — the human disposes.
 
-A local MCP file server (FileBridge) + a browser bridge (MCPBridge) that togetherlet free web-based LLMs (chat.z.ai, DeepSeek, Perplexity — any chat) read and writelocal files — safely, through a human approval gate.
+A local MCP file server (FileBridge) + a browser bridge (mcpbridge) that together let free web-based LLMs (chat.z.ai, DeepSeek, Perplexity, Qwen any chat) read and writelocal files — safely, through a human approval gate.
 Why
 
 Browser AIs are powerful — but blind. They cannot see your files, your documentation,your project structure. You copy-paste. They guess. They hallucinate.
@@ -95,7 +95,8 @@ read_many	Batch read up to 10 files, 1 MiB total budget, per-file ACL
 write_file	Atomic write (tmp + fsync + os.replace)
  
  
-MCPBridge (2PC gateway)
+mcpbridge (2PC gateway)
+
 Tool
 	
 Purpose

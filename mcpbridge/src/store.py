@@ -149,7 +149,7 @@ class _SingletonLock:
                 return
             if _pid_alive(pid):
                 raise RuntimeError(
-                    f"another MCPBridge host holds the db (pid={pid},"
+		    f"another mcpbridge host holds the db (pid={pid},"
                     f" lock={self.path}); если он завис — убей процесс")
             try:                       # мёртвый pid или мусор → перехват
                 self.path.unlink()

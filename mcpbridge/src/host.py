@@ -34,7 +34,7 @@ from .protocol import ProtocolError, read_msg, send_msg
 from .schema import TOOLSET, DEFAULT_TTL
 from .store import TxStore
 
-ROOT = Path(__file__).resolve().parent.parent    # D:\MCPBridge — без опоры на CWD
+ROOT = Path(__file__).resolve().parent.parent    # корень репо — без опоры на CWD
 
 MCP_EXCLUDED = set()   # имена разведены префиксом ctx_ — коллизий с TOOLSET нет
 MCP_RETRY_S = 15       # период повторных попыток подключения

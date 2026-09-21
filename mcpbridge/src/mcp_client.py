@@ -119,7 +119,7 @@ class MCPClient:
         resp = self._call("initialize", {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "MCPBridge", "version": "1.3"},
+	    "clientInfo": {"name": "UnlockBridge", "version": "1.3"},
         }, timeout=timeout)
         if "error" in resp:
             raise RuntimeError(f"MCP initialize failed: {resp['error']}")

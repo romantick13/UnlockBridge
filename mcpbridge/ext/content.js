@@ -23,7 +23,7 @@
   let checking = false;
   let debounce = null;
 
-  const log = (...a) => console.log("[MCPBridge]", ...a);
+  const log = (...a) => console.log("[mcpbridge]", ...a);
 
   function waitFor(fn, timeoutMs, stepMs = 500) {
     return new Promise((res) => {
