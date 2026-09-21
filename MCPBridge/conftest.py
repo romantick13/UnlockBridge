@@ -1,4 +1,4 @@
-# conftest.py — в D:\MCPBridge\
+# conftest.py — 
 # даёт import mcpbridge.* при запуске pytest из любого cwd
 import sys
 from pathlib import Path

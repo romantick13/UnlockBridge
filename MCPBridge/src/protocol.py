@@ -16,7 +16,7 @@ def send_msg(obj, out=None) -> None:
     data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
     if len(data) > MAX_OUT:
         raise ProtocolError(f"serialized {len(data)} bytes > {MAX_OUT}")
-    out.write(struct.pack("@I", len(data)))     # native byte order — спека v1.2
+    out.write(struct.pack("<I", len(data)))     # uint32 LE, Native Messaging framing
     out.write(data)
     out.flush()
 
@@ -26,7 +26,7 @@ def read_msg(inp=None):
     header = inp.read(4)
     if not header or len(header) < 4:
         return None                              # EOF: порт закрыт — штатный выход
-    (n,) = struct.unpack("@I", header)
+    (n,) = struct.unpack("<I", header)
     if n == 0 or n > MAX_IN:
         raise ProtocolError(f"bad incoming length {n}")
     body = inp.read(n)

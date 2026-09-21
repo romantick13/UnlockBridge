@@ -46,7 +46,9 @@ class Policy:
             self.roots[logical] = root
         self.deny_dirs  = {d.lower() for d in DENY_DIRS}
         self.deny_names = [p.lower() for p in DENY_NAMES]
-        self.budgets = dict(budgets) if budgets else dict(DEFAULT_BUDGETS)
+        self.budgets = dict(DEFAULT_BUDGETS)   # дефолты — база
+        if budgets:                            # config.json переопределяет ПО КЛЮЧАМ,
+            self.budgets.update(budgets)       # недостающие — от дефолтов (единый источник)
         self.allow_auto_approve = allow_auto_approve
         self.auto_create_bytes = AUTO_CREATE_BYTES
         self.max_write_bytes = MAX_WRITE_BYTES

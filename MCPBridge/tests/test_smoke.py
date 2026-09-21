@@ -9,8 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.mcp_client import MCPClient
 
-TOKEN_FILE = r"D:\ContextBridge\config\.bridge_token"
-BASE = "http://127.0.0.1:8765"
+TOKEN_FILE = r"D:\UnlockBridge\config\.bridge_token"
+BASE = "http://127.0.0.1:8790"
 
 CTX_TOOLS = {"ctx_search_context", "ctx_read_file", "ctx_write_file",
              "ctx_summarize_with_local", "ctx_list_skills", "ctx_get_skill"}

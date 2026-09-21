@@ -64,12 +64,13 @@ class MCPClient:
                 text = line.decode("utf-8", errors="replace")
                 if text.startswith("event:"):
                     event = text.split(":", 1)[1].strip()
-                elif text.startswith("data:") and event:
+                elif text.startswith("data:"):
                     data = text.split(":", 1)[1].strip()
-                    if event == "endpoint":
+                    ev = event or "message"   # SSE-спека: data без event = message
+                    if ev == "endpoint":
                         self._endpoint = data
                         self._responses.put(("endpoint", data))
-                    elif event == "message":
+                    elif ev == "message":
                         try:
                             self._responses.put(("response", json.loads(data)))
                         except json.JSONDecodeError:

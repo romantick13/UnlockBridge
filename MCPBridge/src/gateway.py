@@ -1,6 +1,7 @@
 # src/gateway.py — data plane (инструменты) + control plane (2PC).
 # Политика — в policy.py, запись — fsops.atomic_write, состояние — store.
 import difflib, hashlib, re, secrets, time
+import fnmatch
 from pathlib import Path
 
 from .policy import Policy, PolicyDenied
@@ -147,14 +148,22 @@ class Gateway:
         real = self.policy.resolve(a["ws"], a.get("path", "."))
         if not real.is_dir():
             raise GwError("INVALID_ARGUMENT", "not a directory", True)
-        entries = self.backend.list_dir(real)
+        entries = [(n, k) for n, k in self.backend.list_dir(real)
+                   if n.lower() not in self.policy.deny_dirs
+                   and not any(fnmatch.fnmatch(n.lower(), pat)
+                               for pat in self.policy.deny_names)]
+        # Anti-leak: .git/.ssh/.env*/id_rsa* не светятся модели в выдаче
         return {"status": "ok", "tool": "list_dir", "path": a.get("path", "."),
                 "entries": entries[:500], "truncated": len(entries) > 500}
-
     def _search(self, a):
         pattern = a.get("pattern", "")
         if not isinstance(pattern, str) or not 0 < len(pattern) <= 256:
             raise GwError("INVALID_ARGUMENT", "pattern must be 1..256 chars", True)
+        # ReDoS-граница: запрет вложенных квантификаторов (a+)+ / (a*)+b —
+        # катастрофический бэктрекинг. Полная защита — regex-движок с таймаутом (v1.3).
+        if re.search(r"\((?:[^()\\]|\\.)*[+*][^()]*\)[+*{]", pattern):
+            raise GwError("INVALID_ARGUMENT",
+                          "pattern rejected: nested quantifiers (ReDoS risk)", True)
         try:
             rx = re.compile(pattern)
         except re.error:
@@ -173,6 +182,10 @@ class Gateway:
             if not p.is_file():
                 continue
             rel = p.relative_to(ws_root).as_posix()      # путь от КОРНЯ workspace
+            if any(fnmatch.fnmatch(p.name.lower(), pat)
+                   for pat in self.policy.deny_names):
+                denied += 1                              # секрет по имени (id_rsa*, *.pem) невидим
+                continue
             try:
                 self.policy.resolve(ws, rel)             # deny + reparse + containment
             except PolicyDenied:
@@ -212,6 +225,12 @@ class Gateway:
         b = self.policy.budgets
         if u["commits"] + 1 > b["max_commits"] or u["bytes"] >= b["max_bytes"]:
             raise GwError("POLICY_DENIED", "task budget exhausted", False)
+        # Мягкий DoS-лимит: prepare-вызовы не лимитированы бюджетами (не коммиты),
+        # копим BLOB'ы в базе до коммита. 10 открытых на task — достаточно для
+        # ревью-popup'ов, блокирует бесконечное накопление.
+        if self.store.pending_count(task_id) >= 10:
+            raise GwError("POLICY_DENIED",
+                          "too many pending transactions (confirm or reject)", False)
         # Снимок: stat ДО чтения — base_size/mtime согласованы с base_sha256
         st = self.backend.stat(real)
         cur = self.backend.read_bytes(real)

@@ -251,6 +251,8 @@ class TxStore:
             f["new_size"] = len(f["new_content"])
         row = {"tx_id": tx_id, "status": "prepared",
                "created_at": time.time(), "expires_at": time.time() + ttl, **f}
+        # КЛЮЧИ row — внутренние (не от пользователя). НЕ делать ключи
+        # зависимыми от входа — это конкатенация в SQL.
         self.db.execute(
             f"INSERT INTO tx({','.join(row)}) VALUES({','.join(':'+k for k in row)})",
             row)
@@ -279,3 +281,8 @@ class TxStore:
         return self.db.execute(
             "SELECT 1 FROM tx WHERE task_id=? AND rel_path=? AND status='committed'",
             (task_id, rel_path)).fetchone() is not None
+
+    def pending_count(self, task_id):
+        return self.db.execute(
+            "SELECT COUNT(*) FROM tx WHERE task_id=? AND status='prepared'",
+            (task_id,)).fetchone()[0]
