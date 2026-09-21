@@ -1,0 +1,18 @@
+# FileBridge — Access Control List (deny-by-default)
+# Скопируй этот файл в config\acl.yaml и подставь СВОИ пути.
+
+disk_access:
+  # Чёрный список — проверяется ПЕРВЫМ, приоритетнее allowed
+  denied:
+    - "C:\\Windows"
+    - "C:\\Program Files"
+    - "C:\\Program Files (x86)" 
+    - "C:\\Users"
+
+  # Что можно ЧИТАТЬ (список корней)
+  read_allowed:
+    - "D:\\Projects"
+
+  # Что можно ЗАПИСЫВАТЬ (список корней — держи узким!)
+  write_allowed:
+    - "D:\\Projects\\MyTestApp"

@@ -1,0 +1,68 @@
+# ============ Секреты и локальная конфигурация ============
+config/acl.yaml
+config/.bridge_token
+config/bridge_origins.json
+**/bridge_config.json
+**/.bridge_token
+**/host_debug.log
+
+# ============ Python ============
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+
+# ============ Тесты ============
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.mypy_cache/
+.ruff_cache/
+
+# ============ Рантайм-артефакты моста ============
+bridge.db
+bridge.db-wal
+bridge.db-shm
+bridge.db.lock
+*.log
+*.tmp
+.ctx-tmp-*
+*.stale.md
+
+# Native messaging manifest (генерится install_host.ps1)
+com.example.mcp_bridge.json
+
+# ============ Сборка (M5: PyInstaller) ============
+build/
+dist/
+*.spec
+
+# ============ Firefox / web-ext ============
+web-ext-artifacts/
+*.zip
+
+# ============ Секреты — профилактика ============
+*.pem
+*.key
+
+# ============ Merge-хвосты ============
+*.orig
+*.rej
+
+# ============ IDE / OS ============
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini
+
+# ============ В репо живут ТОЛЬКО example-шаблоны ============
+# config/acl.example.yaml
+# config/bridge_config.example.json
+# config/bridge_origins.example.json
+
+# Дым/интеграционные тесты могут создавать временные выходные файлы
+tests/out/

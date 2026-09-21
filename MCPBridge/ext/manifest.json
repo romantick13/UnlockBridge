@@ -1,0 +1,44 @@
+{
+  "manifest_version": 2,
+  "name": "MCP Bridge",
+  "version": "1.3.2",
+  "description": "Local MCP bridge: chat model - native host - gateway",
+  "browser_specific_settings": {
+    "gecko": { "id": "mcp-bridge@example.local" }
+  },
+  "permissions": ["nativeMessaging", "clipboardRead", "clipboardWrite"],
+  "background": { "scripts": ["background.js"], "persistent": true },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://localhost:3000/*",
+        "http://localhost:8080/*",
+        "http://localhost:3080/*",
+        "http://127.0.0.1:3000/*",
+        "http://127.0.0.1:8080/*",
+        "http://127.0.0.1:3080/*"
+      ],
+      "js": [
+        "adapters/parser.js",
+        "adapters/base.js",
+        "adapters/selfhosted.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://chat.z.ai/*"],
+      "js": [
+        "adapters/parser.js",
+        "adapters/base.js",
+        "adapters/zai.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "browser_action": {
+    "default_title": "MCP Bridge",
+    "default_popup": "popup.html"
+  }
+}

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { font: 12px Consolas, monospace; width: 380px; margin: 10px; }
+    .ok  { color: #0a7d0a; }
+    .err { color: #c00000; }
+    .warn { color: #b06000; }
+    #mcp { white-space: pre-wrap; margin: 4px 0; }
+    #tools { white-space: pre; background: #f4f4f4; padding: 6px; margin: 6px 0; }
+    #budget { color: #b06000; white-space: pre-wrap; }
+    button { margin: 4px 0; padding: 4px; }
+    #openmock, #test { width: 100%; }
+    pre { background: #f4f4f4; padding: 6px; overflow: auto; max-height: 160px; }
+    .confirm { border: 1px solid #999; padding: 6px; margin: 6px 0; }
+    .confirm pre { max-height: 140px; }
+    .confirm button { width: 48%; }
+    hr { margin: 8px 0; }
+  </style>
+</head>
+<body>
+  <div id="state">…</div>
+  <div id="mcp">…</div>
+  <div id="tools">…</div>
+  <div id="budget"></div>
+  <button id="openmock">Открыть мок-чат</button>
+  <button id="test">Тест: list_dir(".")</button>
+  <hr>
+  <b>Мост для чата (clipboard)</b>
+  <div id="cbStatus" style="margin:4px 0; white-space:pre-wrap;">...</div>
+  <button id="clipRun" style="width:100%">Выполнить из буфера</button>
+  <button id="clipCopy" style="width:100%">Скопировать result в буфер</button>
+  <pre id="out"></pre>
+  <hr>
+  <b>Подтверждения записи</b>
+  <div id="confirms"></div>
+  <script src="adapters/parser.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

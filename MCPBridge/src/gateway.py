@@ -1,0 +1,368 @@
+# src/gateway.py — data plane (инструменты) + control plane (2PC).
+# Политика — в policy.py, запись — fsops.atomic_write, состояние — store.
+import difflib, hashlib, re, secrets, time
+from pathlib import Path
+
+from .policy import Policy, PolicyDenied
+from .fsops import atomic_write
+from .schema import (FINAL_STATES, TOOLSET, MAX_LINE, MAX_RESULT_BYTES,
+                     READ_LIMIT_MAX, DEFAULT_TTL)
+
+# Расширения, разрешённые к AUTO-commit (create ≤ auto_create_bytes, без клика).
+# Всё остальное (.py/.cmd/.ini/Makefile/без расширения) → awaiting_user_confirmation.
+# Обоснование: модель недоверенная; промпт-инъекция через read_file не должна
+# уметь создавать исполняемые/конфиг-файлы (conftest.py, sitecustomize.py,
+# .git/hooks/*) без подтверждения пользователем.
+AUTO_CREATE_EXT = {".md", ".txt", ".log", ".rst"}
+
+SEARCH_MAX_FILES = 500
+SEARCH_MAX_MATCHES = 50
+
+
+def sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+class GwError(Exception):
+    def __init__(self, code, message, retryable):
+        super().__init__(message)
+        self.code, self.message, self.retryable = code, message, retryable
+
+
+_TOOL_ARG_FIELDS = {   # whitelist: в аудит — только эти поля, урезанные до 256
+    "list_dir":   ("ws", "path"),
+    "read_file":  ("ws", "path", "offset", "limit"),
+    "stat":       ("ws", "path"),
+    "search":     ("ws", "path", "pattern"),
+    "write_file": ("ws", "path"),
+}
+
+
+def _audit_args(tool, args):
+    out = {}
+    for k in _TOOL_ARG_FIELDS.get(tool, ()):
+        if k in args:
+            v = args[k]
+            out[k] = (v[:256] + "…") if isinstance(v, str) and len(v) > 256 else v
+    if tool == "write_file" and isinstance(args.get("content"), str):
+        out["content_bytes"] = len(args["content"].encode("utf-8"))
+    return out
+
+
+def _diff_summary(diff: str, rel: str, kind: str) -> dict:
+    added = removed = 0
+    for ln in diff.splitlines():
+        if ln.startswith("+") and not ln.startswith("+++"):
+            added += 1
+        elif ln.startswith("-") and not ln.startswith("---"):
+            removed += 1
+    return {"path": rel, "kind": kind,
+            "added_lines": added, "removed_lines": removed}
+
+
+class Gateway:
+    def __init__(self, policy, backend, store, audit, ttl=DEFAULT_TTL):
+        self.policy, self.backend = policy, backend
+        self.store, self.audit, self.ttl = store, audit, ttl
+
+    # ---------- data plane ----------
+    def call(self, *, task_id, call_id, tool, args):
+        if tool not in TOOLSET:
+            raise GwError("INVALID_ARGUMENT", f"unknown tool {tool!r}", True)
+        if not isinstance(args, dict):
+            raise GwError("INVALID_ARGUMENT", "args must be an object", True)
+        self.audit.log("call", task_id=task_id, call_id=call_id,
+                       tool=tool, args=_audit_args(tool, args))
+        if "ws" not in args:
+            raise GwError("INVALID_ARGUMENT", "missing 'ws' in args", True)
+        try:
+            if tool == "read_file":  return self._read_file(args)
+            if tool == "stat":       return self._stat(args)
+            if tool == "list_dir":   return self._list_dir(args)
+            if tool == "search":     return self._search(args)
+            if tool == "write_file": return self._prepare_write(task_id, call_id, args)
+        except PolicyDenied as e:
+            raise GwError(e.code, e.message,
+                          retryable=(e.code == "INVALID_ARGUMENT"))
+        except FileNotFoundError:
+            raise GwError("INVALID_ARGUMENT", "not found", True)
+        except IsADirectoryError:
+            raise GwError("INVALID_ARGUMENT", "path is a directory", True)
+        except PermissionError:
+            # WinError 5/32; текст исключения содержит абсолютный путь —
+            # модели он не показывается
+            raise GwError("POLICY_DENIED", "filesystem access denied", False)
+        except OSError:
+            raise GwError("FILESYSTEM_ERROR", "filesystem error", True)
+
+    def _read_file(self, a):
+        off, lim = int(a.get("offset", 0)), int(a.get("limit", 2000))
+        if off < 0 or not 0 < lim <= READ_LIMIT_MAX:
+            raise GwError("INVALID_ARGUMENT", "offset/limit out of range", True)
+        real = self.policy.resolve(a["ws"], a["path"])
+        out, nbytes, truncated, n = [], 0, False, 0
+        for line in self.backend.iter_lines(real):       # стриминг, без загрузки файла
+            line = line.replace("\r\n", "\n")            # контракт: всегда \n
+            n += 1
+            if n <= off:
+                continue
+            if len(out) >= lim:
+                truncated = True
+                break
+            if "\x00" in line:
+                raise GwError("INVALID_ARGUMENT",
+                              "binary content not supported in v1.2", False)
+            if len(line) > MAX_LINE:
+                # маркер наследует наличие \n: последняя строка файла без \n
+                # не должна получить фантомный перевод строки
+                had_nl = line.endswith("\n")
+                line = (line[:MAX_LINE].rstrip("\r\n")
+                        + " …[line truncated]" + ("\n" if had_nl else ""))
+            b = len(line.encode("utf-8", "replace"))
+            if nbytes + b > MAX_RESULT_BYTES:
+                truncated = True
+                break
+            out.append(line)
+            nbytes += b
+        return {"status": "ok", "kind": "untrusted-data", "tool": "read_file",
+                "path": a["path"], "offset": off, "returned_lines": len(out),
+                "truncated": truncated, "next_offset": off + len(out),
+                "content": "".join(out)}
+
+    def _stat(self, a):
+        real = self.policy.resolve(a["ws"], a["path"])
+        if not real.exists():
+            raise GwError("INVALID_ARGUMENT", "not found", True)
+        s = self.backend.stat(real)
+        h, binary = None, None
+        if s["size"] <= 2 * 1024 * 1024:
+            raw = real.read_bytes()
+            h = sha(raw)
+            binary = b"\x00" in raw[:8192]      # sniff первых 8 KiB
+        return {"status": "ok", "tool": "stat", "path": a["path"],
+                "size": s["size"], "mtime_ns": s["mtime_ns"],
+                "sha256": h, "binary": binary}
+
+    def _list_dir(self, a):
+        real = self.policy.resolve(a["ws"], a.get("path", "."))
+        if not real.is_dir():
+            raise GwError("INVALID_ARGUMENT", "not a directory", True)
+        entries = self.backend.list_dir(real)
+        return {"status": "ok", "tool": "list_dir", "path": a.get("path", "."),
+                "entries": entries[:500], "truncated": len(entries) > 500}
+
+    def _search(self, a):
+        pattern = a.get("pattern", "")
+        if not isinstance(pattern, str) or not 0 < len(pattern) <= 256:
+            raise GwError("INVALID_ARGUMENT", "pattern must be 1..256 chars", True)
+        try:
+            rx = re.compile(pattern)
+        except re.error:
+            raise GwError("INVALID_ARGUMENT", "bad regex", True)
+        ws = a["ws"]
+        base = self.policy.resolve(ws, a.get("path", "."))
+        ws_root = self.policy.roots[ws]
+        matches, files, skipped_large, denied = [], 0, 0, 0
+        stopped_files = False
+        for p in sorted(base.rglob("*")):
+            if files >= SEARCH_MAX_FILES:
+                stopped_files = True            # просмотрены не все файлы
+                break
+            if len(matches) >= SEARCH_MAX_MATCHES:
+                break
+            if not p.is_file():
+                continue
+            rel = p.relative_to(ws_root).as_posix()      # путь от КОРНЯ workspace
+            try:
+                self.policy.resolve(ws, rel)             # deny + reparse + containment
+            except PolicyDenied:
+                denied += 1
+                continue
+            files += 1
+            try:
+                if p.stat().st_size > MAX_RESULT_BYTES:
+                    skipped_large += 1
+                    continue
+                for i, line in enumerate(self.backend.iter_lines(p), 1):
+                    if len(line) > MAX_LINE:             # ReDoS-граница: вход урезан
+                        line = line[:MAX_LINE]
+                    if rx.search(line):
+                        matches.append({"path": rel, "line": i,
+                                        "text": line.rstrip()[:200]})
+                        if len(matches) >= SEARCH_MAX_MATCHES:
+                            break
+            except (OSError, UnicodeError):
+                continue
+        return {"status": "ok", "tool": "search", "pattern": pattern,
+                "matches": matches,
+                "stats": {"files_scanned": files,
+                          "files_skipped_large": skipped_large,
+                          "files_denied": denied},
+                "truncated": (len(matches) >= SEARCH_MAX_MATCHES
+                              or stopped_files)}
+
+    def _prepare_write(self, task_id, call_id, a):
+        content = a["content"].encode("utf-8")
+        if len(content) > self.policy.max_write_bytes:
+            raise GwError("PAYLOAD_TOO_LARGE", "content exceeds max_write_bytes", True)
+        real = self.policy.resolve(a["ws"], a["path"])
+        # Budget pre-check: отказ ДО insert — пользователь не должен кликать
+        # «Применить» в заведомо мёртвый tx. Финальная инстанция — commit.
+        u = self.store.task_usage(task_id)
+        b = self.policy.budgets
+        if u["commits"] + 1 > b["max_commits"] or u["bytes"] >= b["max_bytes"]:
+            raise GwError("POLICY_DENIED", "task budget exhausted", False)
+        # Снимок: stat ДО чтения — base_size/mtime согласованы с base_sha256
+        st = self.backend.stat(real)
+        cur = self.backend.read_bytes(real)
+        base = sha(cur) if cur is not None else None
+        kind = "overwrite" if cur is not None else "create"
+        # auto-commit только для allowlist-расширений: промпт-инъекция не
+        # должна уметь создавать исполняемые/конфиг-файлы без клика юзера
+        auto = (kind == "create"
+                and len(content) <= self.policy.auto_create_bytes
+                and self.policy.allow_auto_approve
+                and Path(a["path"]).suffix.lower() in AUTO_CREATE_EXT)
+        token = secrets.token_hex(16)
+        diff = self._diff(cur, content, a["path"])
+        tx_row = self.store.insert(
+            ttl=self.ttl, task_id=task_id, call_id=call_id, token=token,
+            ws=a["ws"], rel_path=a["path"], abs_path=str(real), kind=kind,
+            base_sha256=base, base_size=(st["size"] if st else None),
+            base_mtime_ns=(st["mtime_ns"] if st else None),
+            new_content=content, new_sha256=sha(content), auto_ok=int(auto))
+        tx_id = tx_row["tx_id"]
+        self.audit.log("prepare", tx_id=tx_id, task_id=task_id, call_id=call_id,
+                       path=a["path"], kind=kind,
+                       approval_mode=("auto" if auto else "manual"))
+        new_file = not self.store.path_committed(task_id, a["path"])
+        control = {"tx_id": tx_id, "token": token, "kind": kind, "auto_ok": auto,
+                   "base_sha256": base, "new_sha256": sha(content), "diff": diff,
+                   "expires_at": tx_row["expires_at"],
+                   # предупреждение popup'у: этот tx может не влезть в бюджет
+                   "budget_warning": bool(
+                       u["bytes"] + len(content) > b["max_bytes"]
+                       or u["commits"] + 1 > b["max_commits"]
+                       or u["files"] + (1 if new_file else 0) > b["max_files"])}
+        if auto:
+            # единый путь commit: gateway закрывает auto-tx сам; control_commit
+            # перепроверяет hash-триаж и бюджет — модель ничего не «настаивает»
+            res = self.control_commit(tx_id, token)
+            control["commit_status"] = res["status"]
+            model = {"status": res["status"], "call_id": call_id}
+            if "reason" in res:
+                model["reason"] = res["reason"]
+        else:
+            model = {"status": "awaiting_user_confirmation", "call_id": call_id,
+                     "diff_summary": _diff_summary(diff, a["path"], kind)}
+        # контракт: "model" уходит в чат (без token/tx_id/абсолютных путей),
+        # "control" — только расширению по доверенному каналу
+        return {"model": model, "control": control}
+
+    def _diff(self, old, new, rel):
+        try:
+            a = (old or b"").decode("utf-8").splitlines(keepends=True)
+            b = new.decode("utf-8").splitlines(keepends=True)
+        except UnicodeDecodeError:
+            return "(binary content, diff skipped)"
+        diff = "".join(difflib.unified_diff(
+            a, b, fromfile=f"a/{rel}", tofile=f"b/{rel}", n=3))
+        if len(diff) > MAX_RESULT_BYTES:     # не выпускать за пределы tool-result
+            diff = diff[:MAX_RESULT_BYTES] + "\n…[diff truncated]\n"
+        return diff
+
+    # ---------- control plane ----------
+    def control_commit(self, tx_id: str, token: str) -> dict:
+        with self.store.immediate():          # lock держится и на файловую запись
+            self.store.expire_stale()
+            tx = self.store.get(tx_id)
+            if tx is None:
+                return {"status": "unknown_tx", "tx_id": tx_id}
+            if tx["status"] == "committed":   # committed == файл записан;
+                return {"status": "committed", "tx_id": tx_id}   # НИКАКОГО self-heal
+            if tx["status"] in FINAL_STATES:
+                return {"status": tx["status"], "tx_id": tx_id}
+            if tx["token"] != token:
+                self.audit.log("commit_denied_token", tx_id=tx_id)
+                return {"status": "confirmation_required", "tx_id": tx_id}
+            try:
+                real = self.policy.resolve(tx["ws"], tx["rel_path"])
+            except PolicyDenied as e:
+                self.store.finish(tx_id, "cancelled")
+                self.audit.log("commit_policy_denied", tx_id=tx_id, reason=e.message)
+                return {"status": "cancelled", "tx_id": tx_id,
+                        "reason": "policy_denied", "retryable": False}
+            try:
+                cur = self.backend.read_bytes(real)
+            except OSError:
+                # файл недоступен (locked/стал каталогом): tx остаётся prepared,
+                # результат честно retryable — состояние не меняем
+                self.audit.log("commit_fs_error", tx_id=tx_id,
+                               call_id=tx["call_id"], phase="read")
+                return {"status": "filesystem_error", "tx_id": tx_id,
+                        "retryable": True}
+            cur_sha = sha(cur) if cur is not None else None
+            if cur_sha == tx["new_sha256"]:   # записали, упали до finish → recovery
+                self.store.finish(tx_id, "committed", time.time())
+                self.audit.log("commit_recovered", tx_id=tx_id, path=tx["rel_path"])
+                return {"status": "committed", "tx_id": tx_id}
+            if cur_sha != tx["base_sha256"]:  # сторонняя правка / «файл появился»
+                self.store.finish(tx_id, "conflict")
+                self.audit.log("commit_conflict", tx_id=tx_id, path=tx["rel_path"],
+                               current_sha256=cur_sha)
+                return {"status": "conflict", "tx_id": tx_id, "retryable": True,
+                        "current_sha256": cur_sha,
+                        "message": "file changed after prepare_write"}
+            b, u = self.policy.budgets, self.store.task_usage(tx["task_id"])
+            new_file = not self.store.path_committed(tx["task_id"], tx["rel_path"])
+            if (u["commits"] + 1 > b["max_commits"]
+                    or u["files"] + (1 if new_file else 0) > b["max_files"]
+                    or u["bytes"] + len(tx["new_content"]) > b["max_bytes"]):
+                self.store.finish(tx_id, "cancelled")
+                self.audit.log("commit_budget", tx_id=tx_id,
+                               task_id=tx["task_id"], usage=u)
+                return {"status": "cancelled", "tx_id": tx_id,
+                        "reason": "task_budget_exceeded", "retryable": False}
+            try:
+                atomic_write(real, tx["new_content"])   # СНАЧАЛА файл…
+            except OSError:
+                self.audit.log("commit_fs_error", tx_id=tx_id,
+                               call_id=tx["call_id"], phase="write")
+                return {"status": "filesystem_error", "tx_id": tx_id,
+                        "retryable": True}
+            self.store.finish(tx_id, "committed", time.time())  # …ПОТОМ статус
+            self.audit.log("commit", tx_id=tx_id, task_id=tx["task_id"],
+                           call_id=tx["call_id"],
+                           path=tx["rel_path"], bytes=len(tx["new_content"]),
+                           approval_mode=("auto" if tx["auto_ok"] else "manual"))
+            return {"status": "committed", "tx_id": tx_id}
+
+    def control_reject(self, tx_id, token):
+        with self.store.immediate():
+            self.store.expire_stale()          # TTL честен и для reject
+            tx = self.store.get(tx_id)
+            if tx is None:
+                return {"status": "unknown_tx", "tx_id": tx_id}
+            if tx["status"] in FINAL_STATES:
+                return {"status": tx["status"], "tx_id": tx_id}
+            if tx["token"] != token:
+                return {"status": "confirmation_required", "tx_id": tx_id}
+            self.store.finish(tx_id, "rejected_by_user")
+            self.audit.log("reject", tx_id=tx_id, path=tx["rel_path"])
+            return {"status": "rejected_by_user", "tx_id": tx_id,
+                    "retryable": False}
+
+    def tx_status(self, tx_id):
+        self.store.expire_stale()
+        tx = self.store.get(tx_id)
+        if tx is None:
+            return {"status": "unknown_tx", "tx_id": tx_id}
+        return {"tx_id": tx_id, "status": tx["status"], "kind": tx["kind"],
+                "path": tx["rel_path"], "expires_at": tx["expires_at"]}
+
+    def pending(self, task_id):
+        self.store.expire_stale()
+        return [dict(r) for r in self.store.db.execute(
+            "SELECT tx_id, rel_path, kind, auto_ok, expires_at FROM tx"
+            " WHERE task_id=? AND status='prepared' ORDER BY created_at",
+            (task_id,)).fetchall()]

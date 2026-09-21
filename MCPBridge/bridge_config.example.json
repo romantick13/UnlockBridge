@@ -1,0 +1,11 @@
+{
+  "workspaces": {
+    "project": "D:\\Projects\\MyTestApp\\"
+  },
+  "db_path": "bridge.db",
+  "mcp_url": "http://127.0.0.1:8080/sse",
+  "mcp_token": "",
+  "allow_auto_approve": true,
+  "budgets": { "max_commits": 50, "max_files": 100, "max_bytes": 1048576 },
+  "ttl": 600
+}

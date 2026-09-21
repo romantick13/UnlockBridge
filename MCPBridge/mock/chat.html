@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>MCP Bridge — mock chat</title>
+<style>
+  body { font: 13px Consolas, monospace; max-width: 760px; margin: 20px auto; }
+  #messages { border: 1px solid #ccc; height: 440px; overflow-y: auto; padding: 8px; }
+  .msg { margin: 6px 0; padding: 6px 8px; border-radius: 4px; }
+  .msg .who { font-size: 10px; color: #888; margin-bottom: 2px; }
+  .msg.model { background: #f0f4ff; }
+  .msg.bridge { background: #eef; border-left: 4px solid #6688cc; }
+  .msg pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
+  #banner { display: none; background: #c00a0a; color: #fff; padding: 6px; }
+  textarea { width: 100%; height: 70px; box-sizing: border-box; }
+  button { padding: 6px 16px; }
+</style>
+</head>
+<body>
+<div id="banner">Адаптер моста не загрузился (content script не пришёл на file://).
+Скажи об этом — переключим мок на страницу расширения.</div>
+<div id="messages"></div>
+<textarea id="input" placeholder="Ты — «модель»: напиши ответ, содержащий mcp-call блок…"></textarea>
+<button id="send">Отправить (Ctrl+Enter)</button>
+<script>
+  // ——— «чужой» код чата: про мост не знает ничего ———
+  const messages = document.getElementById("messages");
+  const input = document.getElementById("input");
+
+  function addModelMsg(text) {
+    const div = document.createElement("div");
+    div.className = "msg model";
+    const who = document.createElement("div");
+    who.className = "who"; who.textContent = "model (ты)";
+    const pre = document.createElement("pre");
+    div.append(who, pre);
+    messages.appendChild(div);
+    // имитация стриминга: адаптер обязан дождаться ЗАКРЫТОГО fence-блока
+    let i = 0;
+    const step = Math.max(5, Math.ceil(text.length / 40));
+    const t = setInterval(() => {
+      i = Math.min(text.length, i + step);
+      pre.textContent = text.slice(0, i);
+      messages.scrollTop = messages.scrollHeight;
+      if (i >= text.length) clearInterval(t);
+    }, 25);
+  }
+
+  document.getElementById("send").addEventListener("click", () => {
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    addModelMsg(text);
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      document.getElementById("send").click();
+    }
+  });
+
+  setTimeout(() => {           // self-check: адаптер должен пометить body
+    if (!document.body.dataset.mcpAdapter) {
+      document.getElementById("banner").style.display = "block";
+    }
+  }, 2500);
+</script>
+</body>
+</html>
