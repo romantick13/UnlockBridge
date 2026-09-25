@@ -72,3 +72,23 @@ tests/out/
 mcpbridge/docs/
 
 commitmsg.txt
+handoff.md 
+todo.md
+config-map.md 
+
+# Generated native messaging manifest
+mcpbridge/com.example.mcp_bridge.json
+
+# Optional: if you decide not to commit launcher
+# mcpbridge/run_host.cmd
+
+mcpbridge/bridge_config.json
+mcpbridge/bridge.db
+mcpbridge/bridge.db-wal
+mcpbridge/bridge.db-shm
+mcpbridge/bridge.db.lock
+mcpbridge/host_debug.log
+mcpbridge/com.example.mcp_bridge.json
+**/tree.*
+
+

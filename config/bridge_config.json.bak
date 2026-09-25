@@ -1,0 +1,12 @@
+{
+  "workspaces": { "project": "D:\\Projects\\MyTestApp" },
+  "db_path": "D:\\UnlockBridge\\mcpbridge\\bridge.db",
+  "mcp_url": "http://127.0.0.1:8790/sse",
+  "mcp_token_file": "D:\\UnlockBridge\\config\\.bridge_token",
+  "mcp_timeouts": { "connect_s": 15, "sse_read_s": 300,
+                    "post_connect_s": 10, "post_read_s": 150, "call_s": 150 },
+  "budgets": { "max_commits": 50, "max_files": 100, "max_bytes": 1048576 },
+  "allow_auto_approve": true,
+	
+  "ttl": 600
+}

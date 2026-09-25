@@ -1,230 +1,214 @@
-UnlockBridge
+🔐 UnlockBridge
 
-    Give any browser AI safe, human-approved access to your local files.No API keys. No cloud. No copied prompts. The model proposes — the human disposes.
+UnlockBridge is a human-gated bridge between browser AI assistants (GLM, DeepSeek, Perplexity — any free chat, no API keys) and local MCP servers.
 
-A local MCP file server (FileBridge) + a browser bridge (mcpbridge) that together let free web-based LLMs (chat.z.ai, DeepSeek, Perplexity, Qwen any chat) read and writelocal files — safely, through a human approval gate.
-Why
+The model proposes; the human disposes. No auto-execution. No blind trust.
 
-Browser AIs are powerful — but blind. They cannot see your files, your documentation,your project structure. You copy-paste. They guess. They hallucinate.
+UnlockBridge popup: live diff with Apply/Reject
 
-UnlockBridge fixes this: your browser AI gets structured access to local filesthrough a security-hardened pipeline, while you stay in full control:
+UnlockBridge popup: connected status + confirmation
+🛡️ Security Philosophy
 
-    Every write goes through a 2-phase commit: the model proposes a diff,you review it in a popup, you click "Apply" — or not.
-    Every path is checked against a deny-by-default ACL before touching the disk.
-    Budgets cap how much an autonomous agent can do even if it goes off the rails.
+What we guarantee:
 
-Works with any MCP-compatible client and any MCP-compatible server.
-Components
-Component	Role	Technology
-server.py	File-access MCP server (SSE, JSON-RPC)	FastAPI
-mcpbridge/	Native messaging host, 2PC gateway, policies	Python
-mcpbridge/ext/	Browser extension: chat adapters, popup UI	JavaScript
-Safety model
-Layer	What it protects	How
-ACL (server)	Paths	Deny-by-default; explicit read_allowed / write_allowed roots
-2PC (bridge)	Write operations	prepare → diff → popup → commit; hash-triage (base/new/current)
-Budgets (bridge)	Agent autonomy	max_commits / max_files / max_bytes per session
-Auth (server)	Network	Optional Bearer token for LAN exposure
-Auto-commit allowlist (bridge)	File types	Only new .md/.txt/.log/.rst ≤ 64 KiB auto-approved
-Three budgets (why they exist)
+    Reads (read_file, read_many, list_dir, stat, search) — minimal protection: workspace allowlist + deny-lists + policy guard. Fast and simple.
+    Writes (write_file) — always the full human gate. Nine independent layers:
+        Strict block parser (exactly one [mcp-call] block, nothing after it)
+        Nonce session + duplicate/rate limits
+        Origin check
+        Routing guard (write-shaped tools can never be proxied past the gate)
+        2PC prepare: snapshot + diff in SQLite
+        Human approval: you see the exact diff, you click Apply or Reject
+        Hash triage at commit (foreign edits detected, no silent overwrite)
+        Atomic write (tmp + fsync + replace)
+        Audit log + budgets (every decision recorded, per-task limits)
 
-    Looping agent — model calls read_file 500 times in a row; budget stops it.
-    Drifting model — rewrites the same file 20 times; commit limit caps it.
-    Indirect DoS — mass-reads large files; byte budget absorbs it.
+What we do NOT guarantee: the quality of code the model writes. We are a lock, not a nanny. Review what you approve, pentest what you keep. And obviously: don't let strangers at your computer.
 
-Budgets are per-session (reset on bridge restart). Tune in bridge_config.json:
+Defense in depth, honestly: the MCP server (server.py) is deliberately read-only. Even direct MCP clients (Cherry Studio, IDE agents) cannot write files through it — all writes go exclusively through the bridge's human gate. Policy guard blocks write-shaped tool names and verifies readOnlyHint on every proxied call.
 
-"budgets": { "max_commits": 50, "max_files": 100, "max_bytes": 1048576 }
+Inspired by real incidents: CVE-2025-68143/68144/68145 (Git MCP server → malicious README → hook execution) and the GitHub MCP data-heist (Invariant Labs, 2025).
+🚀 Quick Start (Windows)
+Prerequisites
 
-Quick start (5 minutes)
+    Python 3.10+ (tested on 3.12)
+    Firefox (Chrome support planned)
+    Git
 
-1. Clone & install
+Step 1: Clone & Install Dependencies
 
-git clone https://github.com/romantick13/UnlockBridge.git
-cd UnlockBridge
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt -r requirements-bridge.txt
-
-2. Configure ACL
-
-copy config\acl.example.yaml config\acl.yaml
-
-Edit config\acl.yaml — set your real paths:
-
-disk_access:
-  denied:
-    - "C:\\Windows"
-    - "C:\\Program Files"
-    - "C:\\Program Files (x86)" 
-    - "C:\\Users"
-  read_allowed:
-    - "D:\\Projects"           # ← what AI may READ
-  write_allowed:
-    - "D:\\Projects\\MyWorkApp"  # ← what AI may WRITE (keep narrow!)
-
-3. Start the server (terminal A)
-
-.venv\Scripts\python server.py
-
-Expected: UnlockBridge file server: http://127.0.0.1:8790/sse
-4. Start the bridge host (terminal B)
-
-cd mcpbridge
-..\.venv\Scripts\python host_main.py
-
-5. Load the extension
-
-Firefox: about:debugging → This Firefox → Load Temporary Add-on →
-pick mcpbridge\ext\manifest.json
-6. Test in your browser AI
-
-Open any supported chat and ask:
+git clone https://github.com/romantick13/UnlockBridge.gitcd UnlockBridgepython -m venv .venv.\.venv\Scripts\Activate.ps1pip install -r requirements.txtpip install -r requirements-bridge.txt
 
      
 
-    Read the file README.md from the project root.
+    ⚠️ Security Note: always review requirements*.txt before installing. Minimal, audited dependencies (fastapi, uvicorn, sse-starlette, pyyaml, requests). No telemetry.
 
-Watch: popup shows the call → approve → result streams back into the chat.
-Tools
-FileBridge server (MCP)
-Tool
-	
-Purpose
-read_file	Read a file. Partial reads via offset/length for files > 2 MiB
-read_many	Batch read up to 10 files, 1 MiB total budget, per-file ACL
-write_file	Atomic write (tmp + fsync + os.replace)
- 
- 
-mcpbridge (2PC gateway)
+Step 2: Configure Workspace & ACL
 
-Tool
-	
-Purpose
-read_file	Bridge-side read (workspace policy, popup optional)
-write_file	Bridge-side write (always 2PC + popup)
-list_dir	Directory listing (deny-filtered)
-search	Regex search across workspace (ReDoS-guarded)
-stat	File metadata (size, mtime, sha256, binary sniff)
- 
- 
+copy config\acl.example.yaml config\acl.yaml
+copy mcpbridge\bridge_config.example.json mcpbridge\bridge_config.json
 
-Server tools (ctx_*): search_context, read_file, write_file,
-read_many, summarize_with_local, list_skills, get_skill.
+     config/acl.yaml — what paths the MCP server may read. Deny-lists for secrets (.env, *.key, id_rsa, …) are enforced in code; explicit ACL adds another layer. Save this file as UTF-8 (ANSI/CP1251 breaks the server with a decode error — see Troubleshooting).
+     mcpbridge/bridge_config.json — the bridge config (single source of truth):
+         workspaces.project → your real project folder (e.g. D:/Projects/MyApp)
+         mcp_url → http://127.0.0.1:8790/sse
+         optional: "mcp" section (timeouts/retries) and "mcp_expected_tools" (whitelist of proxied tools)
 
-Configuration
-bridge_config.json (bridge)
+     
 
+    💡 Use forward slashes / in JSON paths to avoid escaping issues.
+    ℹ️ config/bridge_config.json is not used — the only bridge config is mcpbridge/bridge_config.json.
+
+Step 3: Register Native Host (one-time)
+
+cd mcpbridge
+.\install_host.ps1
+
+If PowerShell blocks scripts:
+
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\install_host.ps1
+
+✅ Success criteria: Registered native host: HKCU:\Software\Mozilla\NativeMessagingHosts\com.example.mcp_bridge
+Step 4: Start the MCP Server
+
+In a separate terminal window:
+
+cd /d D:\UnlockBridge
+set MCP_REQUIRE_TOKEN=1
+".venv\Scripts\python.exe" server.py
+
+…or simply:
+
+start_server.cmd
+(stop_server.cmd for stopping server.py)
+
+(the script sets MCP_REQUIRE_TOKEN=1 automatically; stop the server with stop_server.cmd — graceful shutdown can hang on live SSE connections, the stop script kills by port owner)
+
+UnlockBridge file server (READ-ONLY): http://127.0.0.1:8790/sse
+Auth: ON (Bearer)
+ACL: D:\UnlockBridge\config\acl.yaml (edit paths before first real use!)
+Writes: NOT served here — go through the UnlockBridge bridge (human gate).
+Uvicorn running on http://127.0.0.1:8790
+
+The server generates a token in config/.bridge_token. The server is READ-ONLY by design — writes only go through the bridge (human gate).
+Step 5: Launch the Extension in Firefox
+
+    Open about:debugging#/runtime/this-firefox
+    Load Temporary Add-on… → select mcpbridge/ext/manifest.json
+    Navigate to https://chat.z.ai (or Claude / Perplexity)
+    Refresh the page (F5)
+    Click the UnlockBridge icon
+
+Status check:
+
+     Popup shows ● connected, reconnects: 0
+     Server: connected (v1.2)
+     Nonce is visible (masked) — insert the contract via the popup button, then send it yourself
+
+If it says WAITING — wait 15 s (reconnect interval) or check Step 4.
+🛡️ How It Works (Human-in-the-Loop)
+
+    AI proposes: the model outputs a structured block:
+
+[mcp-call]
 {
-  "workspaces": { "project": "D:\\YourProject" },
-  "db_path": "D:\\UnlockBridge\\mcpbridge\\bridge.db",
-  "mcp_url": "http://127.0.0.1:8790/sse",
-  "mcp_token_file": "D:\\UnlockBridge\\config\\.bridge_token",
-  "mcp_timeouts": { "connect_s": 15, "sse_read_s": 300,
-                    "post_connect_s": 10, "post_read_s": 150, "call_s": 150 },
-  "allow_auto_approve": false,
-  "budgets": { "max_commits": 50, "max_files": 100, "max_bytes": 1048576 },
-  "ttl": 600
+  "nonce": "…",
+  "task_id": "task-1",
+  "call_id": "call-5",
+  "tool": "write_file",
+  "args": { "ws": "project", "path": "notes.md", "content": "…" }
 }
+[/mcp-call]
 
-allow_auto_approve: false — recommended default: every write needs
-popup confirmation. Set true only for the auto-allowlist case
-(new .md/.txt/.log/.rst ≤ 64 KiB).
-Tiers (tune by trust level)
-Scenario
-	
-max_commits
-	
-max_files
-	
-max_bytes
-Cautious (new project)	10	20	256 KB
-Standard	50	100	1 MiB
-Trusted (long-running)	200	500	8 MiB
- 
- 
-Architecture (summary)
-
-Full details — see ARCHITECTURE.md.
-
-Browser AI (untrusted)
-      │  [mcp-call] blocks parsed by extension
-      ▼
-Firefox Extension ── popup: approve/reject ──┐
-      │ Native Messaging (≤1 MiB)            │ 2PC + budgets
-      ▼                                      ▼
-Python Host ── routing ──┬── Gateway (2PC, ACL, deny-lists)
-                         └── MCP proxy ──▶ MCP-compatible server
-                                              │
-                                              ▼
-                                        Local files (ACL'd)
-
-Testing
-
-# Server smoke (requires server running):
-.venv\Scripts\python tests\test_smoke.py
-
-# Bridge full suite:
-cd mcpbridge
-..\.venv\Scripts\python -m pytest tests\ -v
-
-Security notes
-
-     Listens on 127.0.0.1 only. For LAN exposure: MCP_REQUIRE_TOKEN=1,
-    token auto-generated at config\.bridge_token, restrict
-    config\bridge_origins.json to your bridge origins.
-     config/acl.yaml, .bridge_token, bridge_config.json, host_debug.log
-    are git-ignored — never commit them.
-     host_debug.log contains the content of your documents — it is a local
-    debug artifact, never ship it anywhere.
-     Windows junctions/symlinks inside workspaces are rejected (M5 hardening).
-     ReDoS guard on search patterns (nested quantifiers rejected).
-
-Disclaimer
-
-UnlockBridge is not an official implementation of Model Context Protocol
-and is not affiliated with Anthropic or the Linux Foundation. It provides a
-security gateway for selected MCP-compatible tools and independent local
-tool backends.
-License
-
-MIT — see LICENSE.
-
-
-
-Русская секция — быстрый старт
-
-Что это
-
-Мост между браузерным ИИ (бесплатные чаты: chat.z.ai, DeepSeek, Perplexity)
-и твоими локальными файлами. ИИ читает и пишет файлы — только после твоего
-подтверждения в popup.
-
-Установка (5 минут)
-
-git clone https://github.com/romantick13/UnlockBridge.git
-cd UnlockBridge
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt -r requirements-bridge.txt
-copy config\acl.example.yaml config\acl.yaml
-# ОТКРОЙ config\acl.yaml и подставь СВОИ пути (что можно читать/писать)
-.venv\Scripts\python server.py        # терминал A — сервер
-cd mcpbridge
-..\.venv\Scripts\python host_main.py  # терминал B — мост
-# Firefox: about:debugging → Load Temporary Add-on → mcpbridge\ext\manifest.json
-
-Три уровня защиты
-
-    ACL — пути жёстко ограничены (deny-by-default, C:\Users закрыт)
-    2PC + popup — каждая запись через diff-подтверждение
-    Бюджеты — лимиты автономности на сессию (50 записей / 100 файлов / 1 MiB)
-
-Первый запрос
-
-Открой чат (chat.z.ai и т.п.) и спроси:
+    The bridge intercepts: content.js parses strictly (exactly one block, nothing after). background.js validates nonce, duplicates, rate limits.
+    The host executes safely: reads return immediately; writes prepare a 2PC transaction — snapshot, diff, SQLite.
+    You confirm: the popup shows the exact diff. You click Apply or Reject.
+    Commit/abort: the file changes on disk only after your click. Rejected = nothing written.
+    Result prefill: the outcome (committed / rejected) is pre-filled into the chat input. You press Send yourself.
 
      
 
-    Прочитай файл README.md и перескажи, что это за проект
+    🔒 Critical security property: the AI never sees the commit token. It cannot bypass the popup. Even fully prompt-injected, it cannot write a file without your mouse click.
 
-Подтверди вызов в popup — и модель ответит по твоим локальным данным.
+Two tool contracts (the model learns them from the auto-generated skill):
+Tool
+	
+Route
+	
+Purpose
+read_file, list_dir, stat, search, write_file	gateway (host)	single reads + all writes (human gate)
+read_many	MCP server (read-only)	batch read up to 10 files, requires absolute workspace_root
+ 
+ 
+🧪 Testing Your Setup
+
+After inserting the contract via the popup button, try:
+
+    List directory: "Show me the contents of the current workspace."
+    Read a file: "Read the first 500 bytes of README.md."
+    Write (safe): "Create a new file named test_unlock.md with content 'Hello from UnlockBridge'." → check the popup diff → Reject it first (file must NOT appear), then repeat and Apply.
+    Verify: "Run stat on test_unlock.md" — size/sha256 confirm the write.
+
+⚙️ Configuration Details
+mcpbridge/bridge_config.json
+Field
+	
+Description
+	
+Default
+workspaces	Map name → absolute path. Must exist.	{}
+db_path	SQLite path for transactions.	bridge.db
+mcp_url	SSE endpoint of the MCP server.	http://127.0.0.1:8790/sse
+mcp_token_file	Path to bearer token (file written by the server).	../config/.bridge_token
+mcp_timeouts	{connect_s, sse_read_s, post_connect_s, post_read_s, call_s}	see example
+mcp	Bridge limits: {retry_s, watchdog_s, cleanup_s, tx_max_age_s} — values are clamped to safe ranges; broken/missing → in-code defaults	in-code defaults
+mcp_expected_tools	Whitelist of proxied server tools (defense-in-depth).	[] (all guarded tools pass)
+allow_auto_approve	true = small creates skip the popup. The bridge logs a WARNING when true. Recommended: keep false — write = always human gate.	false
+budgets	{max_commits, max_files, max_bytes} per task.	see example
+ttl	Prepared-transaction TTL (seconds).	600
+ 
+ 
+config/acl.yaml
+
+What the MCP server allows. Even if the bridge permits a path, the server can deny it by YAML — keep them consistent. Secrets are additionally hard-denied in code (.env*, *.pem/.key/.p12/.pfx, *.sqlite*, id_rsa*, .bridge_token) regardless of ACL.
+🎯 Live demonstration of the core promise: an untrusted planner in action (real E2E)
+
+In a live session, the model-planner:
+
+     Detected a byte-level mismatch in a file — by comparing the current stat (size/sha256) against its own snapshot from an earlier read_many — without re-reading the file (context saving);
+     Made an exact diagnosis: the original file was Windows CRLF (0D 0A) with a trailing newline, while its write_file produced an LF version. "Equivalent for pip" ≠ byte-for-byte identical;
+     Proposed a byte-exact restore through the same gate — and every write (both the breaking one and the restoring one) went through human approval; both transactions are in the audit log;
+     All attempts to escape the workspace (absolute path, ../-traversal) were blocked by the policy guard before ACL — the model documented the refusal and switched to the allowed tools;
+     It behaves like a meticulous engineer, not a tool-caller. Data ≠ Instructions, an error policy, self-correction after rejections — and byte-level accuracy with an understanding of CRLF semantics. This is no longer just an "untrusted planner" — it is an untrusted senior developer under our supervision.
+
+🐞 Troubleshooting
+
+Popup shows ○ disconnected / "No such native application"
+Registry entry missing or corrupted → run install_host.ps1 -Force, restart Firefox completely.
+
+Popup shows Server: WAITING
+MCP server not running / wrong port/token → check Step 4; compare mcp_url in the bridge config; check mcpbridge/host_debug.log for MCP connect failed.
+
+Startup crash: FileNotFoundError: bridge_config.json
+The bridge config is missing (deleted or never created) → restore it from bridge_config.example.json and fill in workspaces. The bridge fails fast and loud on purpose — there are no safe defaults for workspace paths.
+
+Server logs ⛔ ACL UNREADABLE ... deny-by-default
+Your acl.yaml is saved in ANSI/CP1251 → re-save it as UTF-8. Until fixed, the server denies everything (fail-closed).
+
+'utf-8' codec can't decode byte ...
+A project file (or acl.yaml) is ANSI/CP1251 → convert to UTF-8 (VS Code / Notepad++ / FAR Manager).
+
+Duplicate call_id errors
+The model reused an ID or the page refreshed mid-stream → ask for a new ID, or Rotate nonce in the popup.
+
+Deep diagnostics: Firefox → about:debugging → Inspect (background) → console:
+copy(JSON.stringify(await __dumpTrace(), null, 1))
+— dumps the ring buffer of the last 300 trace events (parse → validate → route → execute → reply → deliver) for every tool call, both bridge sides.
+📜 License & Credits
+
+MIT License. Independent project. Not affiliated with Anthropic, Z.AI or Mozilla.
+
+Built by ThreeI (ТриИ). Special thanks to early testers who demanded public release despite my preference for private utility. 😎
+
 

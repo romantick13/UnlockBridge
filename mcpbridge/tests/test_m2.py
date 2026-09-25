@@ -65,13 +65,21 @@ def test_send_msg_oversize_guard():
 def test_hello_tools_list(tmp_path):
     proc = spawn(tmp_path)
     resp = talk(proc, {"type": "hello"})
-    assert resp["type"] == "hello" and resp["version"] == "1.3"
+
+    # контракт hello: тип, версия ветки 1.x, обязательные поля
+    assert resp["type"] == "hello"
+    assert resp["version"].startswith("1.")
+    assert isinstance(resp["tools"], list)
+    assert isinstance(resp["workspaces"], list)
+
+    # без MCP-сервера в тестовом окружении: ровно gateway-TOOLSET
     assert set(resp["tools"]) == {"list_dir", "read_file", "stat",
                                   "search", "write_file"}
     assert resp["workspaces"] == ["project"]
-    rc, err = shutdown(proc)
-    assert rc == 0 and err == ""     # stdout чист — ни одного лишнего байта
 
+    # stdout чист — ни одного лишнего байта (жесткий контракт протокола)
+    rc, err = shutdown(proc)
+    assert rc == 0 and err == ""
 
 def test_write_commit_via_host(tmp_path):
     proc = spawn(tmp_path)

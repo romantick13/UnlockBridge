@@ -1,11 +1,22 @@
 {
   "workspaces": {
-    "project": "D:\\Projects\\MyTestApp\\"
+    "project": "CHANGE_ME_TO_EXISTING_PROJECT_PATH"
   },
   "db_path": "bridge.db",
-  "mcp_url": "http://127.0.0.1:8080/sse",
-  "mcp_token": "",
-  "allow_auto_approve": true,
-  "budgets": { "max_commits": 50, "max_files": 100, "max_bytes": 1048576 },
+  "mcp_url": "http://127.0.0.1:8790/sse",
+  "mcp_token_file": "../config/.bridge_token",
+  "mcp_timeouts": {
+    "connect_s": 15,
+    "sse_read_s": 300,
+    "post_connect_s": 10,
+    "post_read_s": 150,
+    "call_s": 150
+  },
+  "allow_auto_approve": false,
+  "budgets": {
+    "max_commits": 50,
+    "max_files": 100,
+    "max_bytes": 1048576
+  },
   "ttl": 600
 }

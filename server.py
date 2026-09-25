@@ -1,5 +1,5 @@
 """
-UnlockBridge — file-access MCP server with human-in-the-loop safety.
+UnlockBridge — file-access MCP server (READ-ONLY) with human-in-the-loop safety.
 
 Part of the UnlockBridge stack: gives browser-based AI chats safe,
 human-approved access to local files. The model proposes; the human disposes.
@@ -7,15 +7,30 @@ human-approved access to local files. The model proposes; the human disposes.
 Works with any MCP-compatible client (Cherry Studio, bridges, IDE agents)
 via SSE transport. Search/RAG layer intentionally excluded — pair it with
 your own MCP knowledge server if needed.
-"""
 
+v1.2 [rev-Kimi-7, fixes 1/2/11]:
+  - fix-1 (БЛОКЕР): CORS fail-closed. Было: ALLOWED_ORIGINS or ["*"] —
+    пустой whitelist давал ACAO:* → drive-by чтение read_allowed файлов
+    любым сайтом из браузера владельца (REQUIRE_TOKEN по умолчанию OFF).
+    Стало: пустой whitelist = ACAO не ставится вовсе; не-браузерные
+    клиенты (мост, Cherry Studio) CORS не видят — им всё равно.
+  - fix-2: HARD-DENY секретов В КОДЕ (symmetric to gateway): .env*,
+    *.pem/.key/.p12/.pfx, *.sqlite(3), id_rsa/id_ed25519/id_ecdsa (+.pub
+    через префиксы), .bridge_token — до ACL-проверок. yaml-glob невозможен,
+    поэтому суффиксы/имена здесь.
+  - fix-11: WARNING при биндинге не на 127.0.0.1 без REQUIRE_TOKEN.
+  - fix-10: offset/length-конверсии внутри try (битый аргумент не валит
+    батч целиком).
+v1.1 [phase-A]: write_file СНЯТ — сервер READ-ONLY, все записи через мост
+  (gateway 2PC + human gate). readOnlyHint: true на всех тулах.
+  ACL fail-closed: битый/чужой yaml = deny-all, не исключение.
+"""
 import os
 import json
 import uuid
 import secrets
 import asyncio
 import time
-import tempfile
 
 import yaml
 from fastapi import FastAPI, Request
@@ -29,8 +44,8 @@ TOKEN_PATH    = os.environ.get("FB_TOKEN",   os.path.join(BASE, "config", ".brid
 ORIGINS_PATH  = os.environ.get("FB_ORIGINS", os.path.join(BASE, "config", "bridge_origins.json"))
 HOST          = os.environ.get("FB_HOST", "127.0.0.1")
 PORT          = int(os.environ.get("FB_PORT", "8790"))
-MAX_READ_SIZE = 2 * 1024 * 1024  # 2 MiB
-SERVER_VERSION = "1.0"
+MAX_READ_SIZE = 2 * 1024 * 1024  # 2 MiB — interior limit, сознательно вне FB_* env
+SERVER_VERSION = "1.2"
 
 # --- АУТЕНТИФИКАЦИЯ (опционально, для LAN-доступа) ---
 REQUIRE_TOKEN = os.environ.get("MCP_REQUIRE_TOKEN", "").lower() in ("1", "true", "yes")
@@ -65,13 +80,20 @@ API_TOKEN = _load_or_create_token()
 
 app = FastAPI(title="UnlockBridge")
 
-_allowed = ALLOWED_ORIGINS or ["*"]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_allowed,
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-UnlockBridge-Client"],
-)
+# [v1.2 fix-1] CORS fail-closed: пустой whitelist = НЕ ставим middleware
+# вовсе → ни одного ACAO-заголовка → браузеры блокируют кросс-ориджин
+# чтение. НЕ-браузерные клиенты (мост, Cherry Studio) CORS не соблюдают —
+# им всё равно. ["*"] = drive-by чтение файлов из любого сайта браузера.
+_allowed = ALLOWED_ORIGINS
+if _allowed:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_allowed,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-UnlockBridge-Client"],
+    )
+else:
+    print("🔒 CORS: whitelist пуст — кросс-ориджин браузерные запросы БУДУТ ЗАБЛОКИРОВАНЫ (fail-closed, ок для моста)")
 
 sessions: dict[str, asyncio.Queue] = {}
 
@@ -79,13 +101,21 @@ sessions: dict[str, asyncio.Queue] = {}
 _acl_cache, _acl_ts = None, 0.0
 
 def load_acl():
+    # Грабля №22: конфиг в ANSI валит тул с непонятной ошибкой данных.
+    # Fail-closed: ACL не читается → deny-all + явный текст, не исключение.
     global _acl_cache, _acl_ts
     if _acl_cache is not None and time.time() - _acl_ts < 5.0:
         return _acl_cache
-    with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
-        _acl_cache = yaml.safe_load(f).get('disk_access', {})
+    try:
+        with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
+            _acl_cache = yaml.safe_load(f).get('disk_access', {})
+            _acl_ts = time.time()
+            return _acl_cache
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
+        print(f"⛔ ACL UNREADABLE ({e}) — deny-by-default на все пути до починки")
+        _acl_cache = {}      # нет allowed → check_access всё deny
         _acl_ts = time.time()
-    return _acl_cache
+        return _acl_cache
 
 def _is_subpath(child: str, parent: str) -> bool:
     try:
@@ -94,9 +124,28 @@ def _is_subpath(child: str, parent: str) -> bool:
     except ValueError:
         return False
 
+# [v1.2 fix-2] HARD-DENY секретов В КОДЕ — симметрия с gateway deny-листами.
+# Glob в acl.yaml невозможен → суффиксы/имена здесь, до ACL-проверок.
+_HARD_DENY_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".sqlite", ".sqlite3")
+_HARD_DENY_NAMES = {"id_rsa", "id_ed25519", "id_ecdsa", ".bridge_token"}
+
+def _hard_denied(real_path: str) -> bool:
+    b = os.path.basename(real_path).lower()
+    return (
+        b == ".env"
+        or b.startswith(".env.")
+        or b.endswith(_HARD_DENY_SUFFIXES)
+        or b in _HARD_DENY_NAMES
+        or b.startswith(("id_rsa.", "id_ed25519.", "id_ecdsa."))
+    )
+
 def check_access(file_path: str, mode: str = 'read') -> tuple[bool, str]:
     acl = load_acl()
     real_path = os.path.realpath(file_path)
+    # [v1.2 fix-2] hard-deny ДО ACL: секреты не отдаём, даже если юзер
+    # сам добавил их корень в read_allowed
+    if _hard_denied(real_path):
+        return False, "⛔ Файл отклонён hard-deny (потенциальный секрет)."
     for denied in acl.get('denied', []):
         if _is_subpath(real_path, os.path.realpath(denied)):
             return False, "⛔ Доступ запрещен политикой безопасности."
@@ -105,15 +154,18 @@ def check_access(file_path: str, mode: str = 'read') -> tuple[bool, str]:
             return True, "✅"
     return False, "⛔ Путь не в списке разрешенных."
 
-# --- ИНСТРУМЕНТЫ ---
+# --- ИНСТРУМЕНТЫ (read-only, v1.1+) ---
+
 def tool_read_file(arguments: dict) -> str:
     path = arguments.get("path", "")
-    offset = max(0, int(arguments.get("offset", 0) or 0))
-    length = min(int(arguments.get("length", 0) or 0), MAX_READ_SIZE)
     is_allowed, msg = check_access(path, 'read')
     if not is_allowed:
         return msg
     try:
+        # [v1.2 fix-10] конверсии аргументов внутри try: битый аргумент
+        # даёт читаемую ошибку тула, а не исключение в handler
+        offset = max(0, int(arguments.get("offset", 0) or 0))
+        length = min(int(arguments.get("length", 0) or 0), MAX_READ_SIZE)
         size = os.path.getsize(path)
         if size > MAX_READ_SIZE and length == 0:
             return (f"⛔ Файл {size // 1024} KiB больше лимита {MAX_READ_SIZE // 1024} KiB. "
@@ -142,11 +194,12 @@ def tool_read_many(arguments: dict) -> str:
 
     Форма 1 (контракт): {"files": [{"path": "...", "offset"?: 0, "length"?: 0}]}
     Форма 2 (совместимость): {"paths": ["a.md", "b.md"]}
-    Относительные пути разрешаются от workspace_root (если передан)
-    или от DEFAULT_BASE — корень моста/проектов.
+
+    [v1.1] NOTE: paths НЕ резолвятся от workspace моста — сервер не знает
+    про workspaces. Модель обязана передавать workspace_root, см. skill.md.
     """
     BUDGET = 1 * 1024 * 1024
-    DEFAULT_BASE = os.path.join(BASE, "mcpbridge")  # база относительных путей по умолчанию
+    DEFAULT_BASE = os.path.join(BASE, "mcpbridge")  # историческая база относительных путей
 
     hint_compat = False
     items = arguments.get("files")
@@ -155,9 +208,8 @@ def tool_read_many(arguments: dict) -> str:
         hint_compat = True
 
     if not items or not isinstance(items, list):
-        return ("Ошибка: ожидается {\"files\": [{\"path\": \"...\"}, ...]}. "
-                "НЕ передавай {\"paths\": [...]}. Пример: "
-                "{\"files\": [{\"path\": \"mcpbridge/host_main.py\"}], "
+        return ("Ошибка: ожидается {\"files\": [{\"path\": \"...\"}, ...]} "
+                "с workspace_root. Пример: {\"files\": [{\"path\": \"README.md\"}], "
                 "\"workspace_root\": \"D:\\\\UnlockBridge\"}")
 
     if len(items) > 10:
@@ -180,8 +232,15 @@ def tool_read_many(arguments: dict) -> str:
             continue
 
         path = item.get("path", "")
-        offset = max(0, int(item.get("offset", 0) or 0))
-        length = min(int(item.get("length", 0) or 0), BUDGET - used) if item.get("length") else 0
+        try:
+            # [v1.2 fix-10] конверсии внутри try — один битый элемент
+            # не роняет батч
+            offset = max(0, int(item.get("offset", 0) or 0))
+            length = min(int(item.get("length", 0) or 0), BUDGET - used) if item.get("length") else 0
+        except (TypeError, ValueError) as e:
+            results.append({"index": i, "path": str(path), "status": f"error: bad offset/length: {e}"})
+            report.append({"index": i, "path": str(path), "status": "error"})
+            continue
 
         if not os.path.isabs(path):
             path = os.path.join(base, path.replace("/", os.sep))
@@ -229,40 +288,54 @@ def tool_read_many(arguments: dict) -> str:
     parts.append("=== СВОДКА ===\n" + json.dumps(summary, ensure_ascii=False, indent=1))
     return note + "\n\n".join(parts)
 
-def tool_write_file(arguments: dict) -> str:
-    path = arguments.get("path", "")
-    content = arguments.get("content", "")
-    is_allowed, msg = check_access(path, 'write')
-    if not is_allowed:
-        return msg
-    try:
-        d = os.path.dirname(path)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=d or ".", prefix=".unlock-tmp-")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(content)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        return f"✅ Сохранено: {path}"
-    except Exception as e:
-        return f"Ошибка: {e}"
-
 TOOLS_MAP = {
     "read_file": tool_read_file,
     "read_many": tool_read_many,
-    "write_file": tool_write_file,
+    # [v1.1] write_file СНЯТ: запись только через мост (gateway 2PC + human gate).
+    # Прямые клиенты читают; для записи подключаются к мосту.
 }
 
 TOOLS_SCHEMAS = [
-    {"name": "read_file", "description": "Reads a file from disk. For files >2MiB use offset/length (in bytes) and read in parts. Auto-detects encoding (UTF-8, UTF-16, cp1251).", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer", "description": "Byte offset for partial reads"}, "length": {"type": "integer", "description": "Bytes to read"}}, "required": ["path"]}},
-    {"name": "read_many", "description": "Batch-read up to 10 files in one call (large files: graphs, diffs, logs). Format: {\"files\": [{\"path\": \"...\"}]} — NOT {\"paths\": [...]}. Relative paths resolve against workspace_root. Total content budget: 1 MiB — files beyond budget are marked budget_skip. Each path is ACL-checked individually. Response: file contents + summary.", "inputSchema": {"type": "object", "properties": {"files": {"type": "array", "items": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}, "length": {"type": "integer"}}, "required": ["path"]}, "minItems": 1, "maxItems": 10}, "workspace_root": {"type": "string", "description": "Base for relative paths, e.g. D:\\UnlockBridge"}}, "required": ["files"]}},
-    {"name": "write_file", "description": "Writes a file to disk (atomic: tmp + fsync + replace).", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}
+    {
+        "name": "read_file",
+        "description": "Reads a file from disk (server is READ-ONLY; file writes go through the UnlockBridge bridge with human approval). For files >2MiB use offset/length (bytes). Auto-detects encoding (UTF-8, UTF-16, cp1251).",
+        "annotations": {"readOnlyHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "offset": {"type": "integer", "description": "Byte offset for partial reads"},
+                "length": {"type": "integer", "description": "Bytes to read"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "read_many",
+        "description": "Batch-read up to 10 files (READ-ONLY server; writes go through the bridge with human approval). Format: {\"files\": [{\"path\": \"...\"}]} with workspace_root for relative paths. Total budget 1 MiB; each path ACL-checked individually.",
+        "annotations": {"readOnlyHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "offset": {"type": "integer"},
+                            "length": {"type": "integer"},
+                        },
+                        "required": ["path"],
+                    },
+                    "minItems": 1,
+                    "maxItems": 10,
+                },
+                "workspace_root": {"type": "string", "description": "Base for relative paths, e.g. D:\\UnlockBridge"},
+            },
+            "required": ["files"],
+        },
+    },
 ]
 
 # --- АУТЕНТИФИКАЦИЯ ---
@@ -365,11 +438,15 @@ async def health(request: Request):
 
 if __name__ == "__main__":
     import uvicorn
-    print(f"UnlockBridge file server: http://{HOST}:{PORT}/sse")
+    print(f"UnlockBridge file server (READ-ONLY): http://{HOST}:{PORT}/sse")
     print(f"Auth: {'ON (Bearer)' if REQUIRE_TOKEN else 'OFF'}")
     if ALLOWED_ORIGINS:
         print(f"CORS origins: {ALLOWED_ORIGINS}")
     else:
-        print("⚠ CORS: unrestricted (bridge_origins.json empty/absent) — fine for localhost bridges")
+        print("⚠ CORS: whitelist empty — browser cross-origin BLOCKED (fail-closed)")
+    if HOST != "127.0.0.1" and not REQUIRE_TOKEN:
+        # [v1.2 fix-11] LAN-биндинг без токена = чтение файлов всей сетью
+        print("⛔ WARNING: bind на LAN без токена — read_allowed доступен всей сети")
     print(f"ACL: {CONFIG_PATH} (edit paths before first real use!)")
-    uvicorn.run(app, host=HOST, port=PORT)
+    print("Writes: NOT served here — go through the UnlockBridge bridge (human gate).")
+    uvicorn.run(app, host=HOST, port=PORT, timeout_graceful_shutdown=5)

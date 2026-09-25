@@ -4,6 +4,12 @@
 // Селекторы подтверждены разведкой (Ctrl+S, 2026-09):
 //   textarea#chat-input, button#send-message-button, .chat-assistant,
 //   #messages-container, .thinking-chain-container
+//
+// v1.4.2 [FIX-DEEPTHINK]: waitForCompletion меряет стабильность
+// CLEANED-текста (без thinking-chain). Raw textContent мутирует во время
+// Deep Think — мост ждал «тишины» вечно, вызовы от думающей модели
+// не парсились (симптом: SKIP-шторм в консоли вкладки + тишина в хосте).
+
 const SEL = {
   assistantMessages: ".chat-assistant",
   messageAnchor: "[id^='message-']",
@@ -48,13 +54,17 @@ class ZaiAdapter extends SiteAdapter {
       });
   }
 
-  async waitForCompletion(timeoutMs = 30000) {
-    const msgs = this.extractAssistantMessages();
-    if (!msgs.length) return false;
-    const last = msgs[msgs.length - 1];
-    // stability по тексту ответа (thinking уже вычтен): GLM-5.3 с Deep Think
-    // может думать долго — 2000мс тишины после последнего изменения текста
-    return watchTextStable(last.el, 2000, timeoutMs);
+  // Стабильность по cleaned-тексту: thinking-стрим больше не держит
+  // watchTextStable в вечной нестабильности [FIX-DEEPTHINK].
+  async waitForCompletion(targetEl, timeoutMs = 30000) {
+    let el = targetEl;
+    if (typeof el === "number") { timeoutMs = el; el = null; } // шим старого вызова
+    if (!el) {
+      const msgs = this.extractAssistantMessages();
+      if (!msgs.length) return false;
+      el = msgs[msgs.length - 1].el;
+    }
+    return watchTextStable(el, 2000, timeoutMs, (n) => this._cleanText(n));
   }
 
   _boxValue(box) {

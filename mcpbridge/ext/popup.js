@@ -1,12 +1,27 @@
 // popup.js — статус тянет из background раз в секунду.
-// M4.1: MCP-статус + health-сверка тулов + ⏰ expired + budget-error.
+// v1.4.0-hotfix:
+// - clipboard-мост удалён;
+// - insert_skill без confirm();
+// - длинные статусы переносятся;
+// - nonce показывается маскированно, полный — в title.
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({
-  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
 }[c]));
+
+function maskNonce(nonce) {
+  if (!nonce) return "(не задан)";
+  if (nonce.length <= 10) return nonce;
+  return nonce.slice(0, 6) + "…" + nonce.slice(-4);
+}
 
 async function refresh() {
   const s = await browser.runtime.sendMessage({ cmd: "status" });
+
   if (s.connected) {
     $("state").innerHTML =
       '<span class="ok">● connected</span> · reconnects: ' + s.reconnects;
@@ -20,27 +35,32 @@ async function refresh() {
   }
 
   if (s.hello) {
-    let mcpLine;
+    let serverLine;
     if (s.hello.mcp) {
-      mcpLine = "MCP: connected" +
-        (s.hello.mcp_version ? " (server v" + s.hello.mcp_version + ")" : "");
+      serverLine = "Server: connected" +
+        (s.hello.mcp_version ? " (v" + esc(s.hello.mcp_version) + ")" : "");
       if (s.hello.mcp_health === "degraded") {
-        mcpLine += '\n<span class="warn">⚠️ HEALTH: нет тулов: ' +
+        serverLine += '\n<span class="warn">⚠️ HEALTH: нет тулов: ' +
           esc((s.hello.mcp_missing || []).join(", ")) + "</span>";
       }
     } else if (s.hello.mcp_status === "waiting") {
-      mcpLine = 'MCP: <span class="warn">WAITING — запусти ContextBridge!</span>';
+      serverLine = 'Server: <span class="warn">WAITING — запусти MCP-сервер!</span>';
     } else {
-      mcpLine = "MCP: off (mcp_url не задан)";
+      serverLine = "Server: off (mcp_url не задан)";
     }
-    // innerHTML со своими span'ами + esc() на все внешние строки
-    $("mcp").innerHTML = mcpLine;
+
+    $("mcp").innerHTML = serverLine;
     $("tools").textContent =
-      "workspaces: " + s.hello.workspaces.join(", ") +
-      "\ntools: " + s.hello.tools.join(", ");
+      "workspaces: " + (s.hello.workspaces || []).join(", ") +
+      "\ntools: " + (s.hello.tools || []).join(", ");
   }
+
   $("budget").textContent = s.lastBudgetError
-    ? "⚠️ BUDGET: " + s.lastBudgetError : "";
+    ? "⚠️ BUDGET: " + s.lastBudgetError
+    : "";
+
+  $("nonce").textContent = maskNonce(s.nonce);
+  $("nonce").title = s.nonce || "";
 
   renderConfirms(s.confirmations || []);
 }
@@ -51,13 +71,16 @@ function renderConfirms(list) {
     box.innerHTML = "<i>нет ожидающих подтверждений</i>";
     return;
   }
+
   box.innerHTML = "";
   for (const c of list) {
     const d = document.createElement("div");
     d.className = "confirm";
+
     const sum = c.summary || {};
     const left = Math.max(0, Math.round((c.expires_at || 0) - Date.now() / 1000));
     const expired = left <= 0;
+
     const head = document.createElement("div");
     head.innerHTML = "<b>" + esc(sum.path || "?") + "</b> · " +
       esc(sum.kind || c.kind || "?") + " · +" +
@@ -66,15 +89,19 @@ function renderConfirms(list) {
       (expired
         ? '<span class="warn">⏰ истёк — отклонится при попытке</span>'
         : "TTL " + left + "с");
+
     const pre = document.createElement("pre");
     pre.textContent = c.diff || "";
+
     const ok = document.createElement("button");
     ok.textContent = "Применить";
     ok.disabled = expired;
     ok.onclick = () => decide(c.call_id, "commit");
+
     const no = document.createElement("button");
     no.textContent = "Отклонить";
     no.onclick = () => decide(c.call_id, "reject");
+
     d.append(head, pre, ok, no);
     box.appendChild(d);
   }
@@ -82,7 +109,11 @@ function renderConfirms(list) {
 
 async function decide(callId, decision) {
   try {
-    await browser.runtime.sendMessage({ cmd: "confirm", call_id: callId, decision });
+    await browser.runtime.sendMessage({
+      cmd: "confirm",
+      call_id: callId,
+      decision,
+    });
     $("out").textContent = decision + " → отправлено, смотри чат";
   } catch (e) {
     $("out").textContent = "ERROR: " + e.message;
@@ -90,149 +121,97 @@ async function decide(callId, decision) {
   refresh();
 }
 
- $("openmock").addEventListener("click", async () => {
+$("openmock").addEventListener("click", async () => {
   await browser.tabs.create({ url: browser.runtime.getURL("mock.html") });
   window.close();
 });
 
- $("test").addEventListener("click", async () => {
+$("insertSkill").addEventListener("click", async () => {
+  $("out").textContent = "вставляю контракт…";
+
+  try {
+    const r = await browser.runtime.sendMessage({ cmd: "insert_skill" });
+
+    if (r && r.ok) {
+      $("out").textContent =
+        "Контракт вставлен в " + (r.host || "активный чат") +
+        (r.inserted ? "" : "\nВнимание: поле ввода не подтвердил вставку");
+    } else {
+      const stage = r && r.stage ? r.stage : "unknown";
+      const reason = r && r.reason ? r.reason : "";
+      const message = r && r.message ? r.message : "неизвестная ошибка";
+      const host = r && r.host ? "\nhost: " + r.host : "";
+
+      $("out").textContent =
+        "Не вставлено\nstage: " + stage +
+        (reason ? "\nreason: " + reason : "") +
+        "\nmessage: " + message +
+        host;
+    }
+  } catch (e) {
+    $("out").textContent = "ERROR: " + (e && e.message ? e.message : String(e));
+  }
+});
+
+$("test").addEventListener("click", async () => {
   $("out").textContent = "calling list_dir…";
+
   try {
     const s = await browser.runtime.sendMessage({ cmd: "status" });
     const wsList = (s.hello && s.hello.workspaces) || [];
+
     if (!wsList.length) {
       $("out").textContent = "нет workspace'ов в конфиге";
       return;
     }
-    const ws = wsList[0];   // первый доступный (сейчас MDC)
+
+    if (!s.nonce) {
+      $("out").textContent = "nonce не задан — жми Rotate";
+      return;
+    }
+
+    const ws = wsList[0];
+    const callId = "popup-test-" + Date.now().toString(16);
+
     const data = await browser.runtime.sendMessage({
-      cmd: "call", tool: "list_dir", args: { ws: ws, path: "." },
+      cmd: "call",
+      nonce: s.nonce,
+      task_id: "popup-test",
+      call_id: callId,
+      tool: "list_dir",
+      args: { ws: ws, path: "." },
     });
+
     $("out").textContent =
-      `ws: ${ws}\n` +
+      "ws: " + ws + "\n" +
       (data.entries || []).slice(0, 20)
-        .map(([name, kind]) => kind.padEnd(6) + " " + name).join("\n") +
+        .map(([name, kind]) => String(kind).padEnd(6) + " " + name)
+        .join("\n") +
       (data.truncated ? "\n…(truncated)" : "");
   } catch (e) {
-    $("out").textContent = "ERROR: " + e.message;
+    $("out").textContent =
+      "ERROR: " +
+      (e && e.code ? e.code + ": " : "") +
+      (e && e.message ? e.message : String(e));
   }
 });
 
-// ==================== Clipboard-мост: чат <-> расширение ====================
-// Цикл: выделил mcp-call в чате → Ctrl+C → [Выполнить из буфера] →
-// → strict-парсер → background → host → ContextBridge → result в память →
-// → [Скопировать result в буфер] → Ctrl+V в чат → модель продолжает.
+$("rotateNonce").addEventListener("click", async () => {
+  $("out").textContent = "ротирую nonce…";
 
-let clipResult = null;   // последний tool-result (текст)
-let clipCallId = null;
-
-function cbLog(msg, isErr = false) {
-  $("cbStatus").textContent = msg;
-  $("cbStatus").style.color = isErr ? "#c00000" : "";
-}
-
- $("clipRun").addEventListener("click", async () => {
   try {
-    cbLog("читаю буфер…");
-    const raw = await navigator.clipboard.readText();
-    if (!raw || !raw.trim()) { cbLog("буфер пуст", true); return; }
+    const r = await browser.runtime.sendMessage({ cmd: "rotate_nonce" });
+    const newNonce = r && r.nonce ? r.nonce : "";
 
-    // Тот же strict-парсер, что и у живого сайта (adapters/parser.js)
-    const r = parseMcpCall(raw);
-    if (r.kind === "none") {
-      cbLog("в буфере нет mcp-call блока — выдели блок в чате и Ctrl+C", true);
-      return;
-    }
-    if (r.kind === "unterminated") {
-      cbLog("блок незакрыт (стриминг?) — скопируй завершённый", true);
-      return;
-    }
-    if (r.kind === "invalid") {
-      clipResult = formatToolResult({
-        call_id: "unknown", status: "error",
-        meta: { code: r.code }, data: r.message + "\nretry: yes",
-      });
-      cbLog("битый блок — result сформирован, скопируй в чат", true);
-      return;
-    }
-
-    // kind === "call" — выполняем через background (тот же путь, что и сайт)
-    const c = r.call;
-    cbLog("выполняю: " + c.tool + " · call_id=" + c.call_id);
-    try {
-      const data = await browser.runtime.sendMessage({
-        cmd: "call",
-        nonce: c.nonce,
-        task_id: c.task_id || "task-1",
-        call_id: c.call_id,
-        tool: c.tool,
-        args: c.args || {},
-      });
-      clipResult = formatToolResultFor(c.call_id, data);
-      clipCallId = c.call_id;
-      cbLog("готово — жми [Скопировать result в буфер]");
-    } catch (e) {
-      clipResult = formatToolResult({
-        call_id: c.call_id, status: "error",
-        meta: { code: e.code || "TRANSPORT" },
-        data: e.message + "\nretry: " + (e.retryable ? "yes" : "no"),
-      });
-      cbLog("ошибка вызова — result сформирован, скопируй в чат", true);
-    }
+    $("out").textContent =
+      "nonce ротирован\n" +
+      "новый: " + newNonce + "\n" +
+      "старый работает ещё 5 минут (grace)";
   } catch (e) {
-    cbLog("clipboard error: " + e.message + " (нужно кликнуть по кнопке," +
-          " чтобы браузер дал доступ к буферу)", true);
+    $("out").textContent = "ERROR rotate: " + (e && e.message ? e.message : String(e));
   }
-});
 
- $("clipCopy").addEventListener("click", async () => {
-  if (!clipResult) { cbLog("нечего копировать — сначала выполни", true); return; }
-  try {
-    await navigator.clipboard.writeText(clipResult);
-    cbLog("result в буфере — вставь в чат (Ctrl+V) и отправь");
-  } catch (e) {
-    cbLog("clipboard write error: " + e.message, true);
-  }
-});
-
-// Форматирование результата — 1:1 с content.js (единый конверт)
-function formatToolResultFor(callId, data) {
-  if (data && data.model && data.control) data = data.model;
-  if (data && data.status === "awaiting_user_confirmation") {
-    const s = data.diff_summary || {};
-    return "[tool-result call_id=" + callId + "]\n" +
-      "status: awaiting_user_confirmation\n" +
-      "path: " + s.path + " · kind: " + s.kind +
-      " · +" + s.added_lines + "/-" + s.removed_lines + "\n" +
-      "diff — в доверенном UI расширения (иконка MCP Bridge)";
-  }
-  if (data && data.tool === "read_file") {
-    return "[tool-result call_id=" + callId + "]\n" +
-      "status: " + data.status + "\n" +
-      "tool: read_file · path: " + data.path + "\n" +
-      "lines: " + (data.offset + 1) + "-" + (data.offset + data.returned_lines) +
-      " · truncated: " + data.truncated +
-      " · next_offset: " + data.next_offset + "\n" +
-      "<<<BEGIN DATA>>>\n" + data.content + "<<<END DATA>>>";
-  }
-  if (data && data.kind === "untrusted-data" && data.content !== undefined) {
-    return "[tool-result call_id=" + callId + "]\n" +
-      "status: " + data.status + "\n" +
-      "tool: " + data.tool + "\n" +
-      "<<<BEGIN DATA>>>\n" + data.content + "<<<END DATA>>>";
-  }
-  return "[tool-result call_id=" + callId + "]\n" + JSON.stringify(data, null, 2);
-}
-
-// финал 2PC: обновить буфер результатом для чата
-browser.runtime.onMessage.addListener((m) => {
-  if (m && m.type === "control_result" && m.ok && m.data && m.data.status
-      && clipCallId) {
-    clipResult = "[tool-result call_id=" + clipCallId + "]\nstatus: "
-      + m.data.status
-      + (m.data.reason ? "\nreason: " + m.data.reason : "");
-    cbLog("«" + m.data.status + "» — жми [Скопировать result в буфер]");
-  }
+  refresh();
 });
 
 refresh();
