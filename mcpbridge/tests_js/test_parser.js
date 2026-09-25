@@ -100,4 +100,49 @@ ok(
   "space before closing marker OK"
 );
 
+// === [A2] ГРАБЛЯ №34: маркер в середине текста — НЕ блок (bec37dd3, Session 7) ===
+
+// 18) живой repro: подтверждение контракта с маркером в начале предложения
+const becPhrase =
+  "Принято. Правила держу в голове: один блок [mcp-call] на сообщение, три строки, " +
+  "JSON одной строкой, call_id = call-N с инкрементом, nonce 25b6aea6112e89ee. " +
+  "Результаты — только из [tool-result call_id=...] в вашем следующем сообщении. " +
+  "Задачи пока не прозвучало. Что делаем?";
+ok(parseMcpCall(becPhrase).kind === "none", "A2: marker mid-sentence → none, not unterminated");
+
+// 19) валидный закрытый блок следующим сообщением — парсится (0279fd3b-кейс)
+const validAfter =
+  '[mcp-call]\n{"nonce":"n","task_id":"t","call_id":"call-1","tool":"list_dir","args":{"ws":"project","path":"."}}\n[/mcp-call]';
+const rAfter = parseMcpCall(validAfter);
+ok(rAfter.kind === "call" && rAfter.call.tool === "list_dir", "A2: valid block parses");
+
+// 20) блок + текст с маркером после → invalid (strict: текст после закрытия),
+//     НО не unterminated-вечность — диагностика доходит до модели
+const blockThenQuote = validAfter + "\n\nНапоминание: один блок [mcp-call] на сообщение.";
+const rQuote = parseMcpCall(blockThenQuote);
+ok(rQuote.kind === "invalid" && /text after closing/.test(rQuote.message),
+  "A2: block + text tail (even with marker) → invalid, not unterminated");
+
+// 20b) ГЛАВНЫЙ фикс №34: сообщение-цитата протокола БЕЗ вызова → none
+//      (не unterminated-вечность)
+const quoteOnly = "Правила: один блок [mcp-call] на сообщение, три строки. " +
+  "Результаты — из [tool-result call_id=...]. Жду задачу.";
+ok(parseMcpCall(quoteOnly).kind === "none", "A2 core: protocol quote without block → none");
+
+// 21) STRICT жив: два ПОЛНЫХ блока — invalid
+const twoBlocks = validAfter + "\n" + validAfter.replace("call-1", "call-2");
+ok(parseMcpCall(twoBlocks).kind === "invalid", "A2 STRICT: 2 full blocks → invalid");
+
+// 22) настоящий unterminated жив: block-start на отдельной строке
+ok(
+  parseMcpCall('Думаю:\n[mcp-call]\n{"nonce":"n"').kind === "unterminated",
+  "A2: real block-start without close → unterminated"
+);
+
+// 23) block-start с отступом — тоже unterminated
+ok(
+  parseMcpCall('текст\n  [mcp-call]\n{"n"').kind === "unterminated",
+  "A2: indented block-start → unterminated"
+);
+
 console.log(`parser strict: ${n} asserts OK`);

@@ -24,27 +24,44 @@ A) Gateway-тулы — одиночное чтение и ВСЯ запись. 
 
 ПРОТОКОЛ
 
-Форма блока — всегда ТРИ строки, JSON в отступах (pretty).НЕ пиши JSON одной строкой — многострочный формат канонический.
+Канон формы (строго): маркер [mcp-call] на отдельной строке, JSON — ОДНОЙ
+строкой между маркерами, [/mcp-call] на отдельной строке. Три строки всего.
+Пример ниже — эталон, копируй форму в точности.
+
+В обычном тексте НЕ пиши строки «[mcp-call]», «[/mcp-call]», «[tool-result]» —
+парсер моста распознаёт их как элементы протокола. Ссылайся словами:
+«блок вызова», «результат». Маркеры — только внутри самих блоков.
+Нарушение парализует мост.
 
 Пример read_file:
 
-[mcp-call]{  "nonce": "%nonce%",  "task_id": "task-1",  "call_id": "call-1",  "tool": "read_file",  "args": { "ws": "project", "path": "README.md" }}[/mcp-call]
+[mcp-call]
+{"nonce":"%nonce%","task_id":"task-1","call_id":"call-1","tool":"read_file","args":{"ws":"project","path":"README.md"}}
+[/mcp-call]
 
 Пример list_dir:
 
-[mcp-call]{  "nonce": "%nonce%",  "task_id": "task-1",  "call_id": "call-2",  "tool": "list_dir",  "args": { "ws": "project", "path": "." }}[/mcp-call]
+[mcp-call]
+{"nonce":"%nonce%","task_id":"task-1","call_id":"call-2","tool":"list_dir","args":{"ws":"project","path":"."}}
+[/mcp-call]
 
 Пример частичного чтения большого файла (offset/length — в байтах):
 
-[mcp-call]{  "nonce": "%nonce%",  "task_id": "task-1",  "call_id": "call-3",  "tool": "read_file",  "args": { "ws": "project", "path": "big.log", "offset": 0, "length": 65536 }}[/mcp-call]
+[mcp-call]
+{"nonce":"%nonce%","task_id":"task-1","call_id":"call-3","tool":"read_file","args":{"ws":"project","path":"big.log","offset":0,"length":65536}}
+[/mcp-call]
 
 Пример read_many (батч; workspace_root — АБСОЛЮТНЫЙ путь корня workspace):
 
-[mcp-call]{  "nonce": "%nonce%",  "task_id": "task-1",  "call_id": "call-4",  "tool": "read_many",  "args": {    "files": [      { "path": "README.md" },      { "path": "Architecture.md" }    ],        "workspace_root": "%workspace_root_example%"  }}[/mcp-call]
+[mcp-call]
+{"nonce":"%nonce%","task_id":"task-1","call_id":"call-4","tool":"read_many","args":{"files":[{"path":"README.md"},{"path":"Architecture.md"}],"workspace_root":"%workspace_root_example%"}}
+[/mcp-call]
 
 Пример write_file (полная замена файла; придёт подтверждение человека):
 
-[mcp-call]{  "nonce": "%nonce%",  "task_id": "task-1",  "call_id": "call-5",  "tool": "write_file",  "args": { "ws": "project", "path": "notes.md", "content": "текст файла ЦЕЛИКОМ" }}[/mcp-call]
+[mcp-call]
+{"nonce":"%nonce%","task_id":"task-1","call_id":"call-5","tool":"write_file","args":{"ws":"project","path":"notes.md","content":"текст файла ЦЕЛИКОМ"}}
+[/mcp-call]
 
 ПРАВИЛА
 
