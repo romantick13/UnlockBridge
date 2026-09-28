@@ -320,7 +320,7 @@ def test_migration_v2_to_v3_backfill(tmp_path):
     db.commit()
     db.close()
     s = TxStore(db_path)                         # 2 → 3
-    assert s.db.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert s.db.execute("PRAGMA user_version").fetchone()[0] == 4
     old, prep = s.get("tx-old"), s.get("tx-prep")
     assert old["new_content"] is None and old["new_size"] == 6
     assert prep["new_content"] == b"keep me"     # prepared жив для recovery

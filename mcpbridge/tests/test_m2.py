@@ -61,23 +61,16 @@ def test_send_msg_oversize_guard():
     with pytest.raises(ProtocolError):
         send_msg({"x": "y" * (MAX_OUT + 10)}, buf)
 
-
 def test_hello_tools_list(tmp_path):
     proc = spawn(tmp_path)
     resp = talk(proc, {"type": "hello"})
-
-    # контракт hello: тип, версия ветки 1.x, обязательные поля
     assert resp["type"] == "hello"
     assert resp["version"].startswith("1.")
     assert isinstance(resp["tools"], list)
     assert isinstance(resp["workspaces"], list)
-
-    # без MCP-сервера в тестовом окружении: ровно gateway-TOOLSET
     assert set(resp["tools"]) == {"list_dir", "read_file", "stat",
-                                  "search", "write_file"}
+                                  "search", "write_file", "mkdir"}
     assert resp["workspaces"] == ["project"]
-
-    # stdout чист — ни одного лишнего байта (жесткий контракт протокола)
     rc, err = shutdown(proc)
     assert rc == 0 and err == ""
 

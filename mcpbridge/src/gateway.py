@@ -1,5 +1,15 @@
 # src/gateway.py — data plane (инструменты) + control plane (2PC).
 # Политика — в policy.py, запись — fsops.atomic_write, состояние — store.
+#
+# v1.5.2 [mkdir-видимость]:
+#  - write_file перечисляет несуществующие parent-каталоги в created_dirs
+#    (control) и в diff-примечании; лимит MAX_CREATED_DIRS_PER_WRITE=5
+#    (сверх — INVALID_ARGUMENT «используй mkdir-цепочку»);
+#  - dirs_used/max_dirs-бюджет на каталоги (SEC-3: иначе write обходит
+#    STRICT-mkdir одним подтверждением);
+#  - control_commit: policy.resolve() перепроверяет reparse-цепочку (2PC-
+#    окно swap), audit.mkdir на каждый фактически созданный уровень;
+#  - fix: _read_file offset/limit int-конверсии → INVALID_ARGUMENT.
 import difflib, hashlib, re, secrets, time
 import fnmatch
 from pathlib import Path
@@ -7,7 +17,8 @@ from pathlib import Path
 from .policy import Policy, PolicyDenied
 from .fsops import atomic_write
 from .schema import (FINAL_STATES, TOOLSET, MAX_LINE, MAX_RESULT_BYTES,
-                     READ_LIMIT_MAX, DEFAULT_TTL)
+                     READ_LIMIT_MAX, DEFAULT_TTL,
+                     MAX_CREATED_DIRS_PER_WRITE)
 
 # Расширения, разрешённые к AUTO-commit (create ≤ auto_create_bytes, без клика).
 # Всё остальное (.py/.cmd/.ini/Makefile/без расширения) → awaiting_user_confirmation.
@@ -97,7 +108,14 @@ class Gateway:
             raise GwError("FILESYSTEM_ERROR", "filesystem error", True)
 
     def _read_file(self, a):
-        off, lim = int(a.get("offset", 0)), int(a.get("limit", 2000))
+        try:
+            # [v1.5.2 fix] int-конверсии под валидацией: "abc" от модели →
+            # INVALID_ARGUMENT, а не INTERNAL_ERROR через ValueError
+            off = int(a.get("offset", 0))
+            lim = int(a.get("limit", 2000))
+        except (TypeError, ValueError):
+            raise GwError("INVALID_ARGUMENT",
+                          "offset/limit must be integers", True)
         if off < 0 or not 0 < lim <= READ_LIMIT_MAX:
             raise GwError("INVALID_ARGUMENT", "offset/limit out of range", True)
         real = self.policy.resolve(a["ws"], a["path"])
@@ -155,6 +173,7 @@ class Gateway:
         # Anti-leak: .git/.ssh/.env*/id_rsa* не светятся модели в выдаче
         return {"status": "ok", "tool": "list_dir", "path": a.get("path", "."),
                 "entries": entries[:500], "truncated": len(entries) > 500}
+
     def _search(self, a):
         pattern = a.get("pattern", "")
         if not isinstance(pattern, str) or not 0 < len(pattern) <= 256:
@@ -170,7 +189,7 @@ class Gateway:
             raise GwError("INVALID_ARGUMENT", "bad regex", True)
         ws = a["ws"]
         base = self.policy.resolve(ws, a.get("path", "."))
-        ws_root = self.policy.roots[ws]
+        ws_root = self.policy.roots[ws]              # [v1.5.2 restore] был потерян
         matches, files, skipped_large, denied = [], 0, 0, 0
         stopped_files = False
         for p in sorted(base.rglob("*")):
@@ -219,12 +238,27 @@ class Gateway:
         if len(content) > self.policy.max_write_bytes:
             raise GwError("PAYLOAD_TOO_LARGE", "content exceeds max_write_bytes", True)
         real = self.policy.resolve(a["ws"], a["path"])
+        root = self.policy.roots[a["ws"]]
+        # [v1.5.2] created_dirs-прогноз: несуществующие parent-каталоги.
+        # Лимит MAX_CREATED_DIRS_PER_WRITE — сверх → INVALID_ARGUMENT
+        # («используй mkdir-цепочку»; тул mkdir — Phase (б)).
+        created_dirs = self.policy.missing_dirs(a["ws"], real.parent)
+        if len(created_dirs) > MAX_CREATED_DIRS_PER_WRITE:
+            raise GwError("INVALID_ARGUMENT",
+                          f"write would create {len(created_dirs)} directories "
+                          f"(max {MAX_CREATED_DIRS_PER_WRITE}) — "
+                          "use mkdir chain instead", True)
         # Budget pre-check: отказ ДО insert — пользователь не должен кликать
         # «Применить» в заведомо мёртвый tx. Финальная инстанция — commit.
         u = self.store.task_usage(task_id)
         b = self.policy.budgets
         if u["commits"] + 1 > b["max_commits"] or u["bytes"] >= b["max_bytes"]:
             raise GwError("POLICY_DENIED", "task budget exhausted", False)
+        # [v1.5.2] dirs-бюджет: created_dirs учитываются (SEC-3 — иначе
+        # write одним подтверждением обходит STRICT-mkdir и max_dirs)
+        dirs_used = self.store.dirs_used(task_id)
+        if dirs_used + len(created_dirs) > b.get("max_dirs", 20):
+            raise GwError("POLICY_DENIED", "task dirs budget exhausted", False)
         # Мягкий DoS-лимит: prepare-вызовы не лимитированы бюджетами (не коммиты),
         # копим BLOB'ы в базе до коммита. 10 открытых на task — достаточно для
         # ревью-popup'ов, блокирует бесконечное накопление.
@@ -244,12 +278,18 @@ class Gateway:
                 and Path(a["path"]).suffix.lower() in AUTO_CREATE_EXT)
         token = secrets.token_hex(16)
         diff = self._diff(cur, content, a["path"])
+        if created_dirs:
+            # [v1.5.2] видимость: пользователь видит каталоги в подтверждении
+            diff = ("Каталоги будут созданы (утверждаются вместе с файлом):\n"
+                    + "\n".join(f"+ mkdir {d}" for d in created_dirs)
+                    + "\n\n" + diff)
         tx_row = self.store.insert(
             ttl=self.ttl, task_id=task_id, call_id=call_id, token=token,
             ws=a["ws"], rel_path=a["path"], abs_path=str(real), kind=kind,
             base_sha256=base, base_size=(st["size"] if st else None),
             base_mtime_ns=(st["mtime_ns"] if st else None),
-            new_content=content, new_sha256=sha(content), auto_ok=int(auto))
+            new_content=content, new_sha256=sha(content), auto_ok=int(auto),
+            dirs_count=len(created_dirs))
         tx_id = tx_row["tx_id"]
         self.audit.log("prepare", tx_id=tx_id, task_id=task_id, call_id=call_id,
                        path=a["path"], kind=kind,
@@ -258,6 +298,7 @@ class Gateway:
         control = {"tx_id": tx_id, "token": token, "kind": kind, "auto_ok": auto,
                    "base_sha256": base, "new_sha256": sha(content), "diff": diff,
                    "expires_at": tx_row["expires_at"],
+                   "created_dirs": created_dirs,
                    # предупреждение popup'у: этот tx может не влезть в бюджет
                    "budget_warning": bool(
                        u["bytes"] + len(content) > b["max_bytes"]
@@ -306,6 +347,8 @@ class Gateway:
                 return {"status": "confirmation_required", "tx_id": tx_id}
             try:
                 real = self.policy.resolve(tx["ws"], tx["rel_path"])
+                # [v1.5.2] resolve() внутри перепроверяет reparse-цепочку
+                # (_check_reparse) — 2PC-окно swap закрыто повторным resolve
             except PolicyDenied as e:
                 self.store.finish(tx_id, "cancelled")
                 self.audit.log("commit_policy_denied", tx_id=tx_id, reason=e.message)
@@ -342,6 +385,10 @@ class Gateway:
                                task_id=tx["task_id"], usage=u)
                 return {"status": "cancelled", "tx_id": tx_id,
                         "reason": "task_budget_exceeded", "retryable": False}
+            # [v1.5.2] audit mkdir: каталоги, реально созданные сайд-эффектом
+            # (missing_dirs — по ФАКТУ перед записью; уже существующие не наши)
+            for d in self.policy.missing_dirs(tx["ws"], real.parent):
+                self.audit.log("mkdir", tx_id=tx_id, path=d, via="write_file")
             try:
                 atomic_write(real, tx["new_content"])   # СНАЧАЛА файл…
             except OSError:

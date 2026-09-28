@@ -259,7 +259,7 @@ def test_store_migration_fresh_and_idempotent(tmp_path):
     tables = {r[0] for r in s.db.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"tx", "audit_events"} <= tables
-    assert s.db.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert s.db.execute("PRAGMA user_version").fetchone()[0] == 4
     s.db.execute("INSERT INTO audit_events(ts,event,payload) VALUES(1,'x','{}')")
     s2 = TxStore(db)                     # повторное открытие — миграция no-op
     assert s2.db.execute(
@@ -296,3 +296,31 @@ def test_missing_root_reparse_still_fails(tmp_path):
             Policy({"link": tmp_path / "link"})
     finally:
         os.rmdir(str(tmp_path / "link"))
+
+# === [v1.5.2] policy-валидация: длины, 8.3-нет, missing_dirs ===
+
+def test_policy_component_length(env, ws):
+    gw, _, _ = env
+    with pytest.raises(GwError) as e:
+        call(gw, "read_file", {"ws": "project", "path": "a" * 101})
+    assert e.value.code == "INVALID_ARGUMENT"
+
+def test_policy_relpath_length(env, ws):
+    gw, _, _ = env
+    long_rel = "/".join(["dir%02d" % i for i in range(30)])  # >200
+    with pytest.raises(GwError) as e:
+        call(gw, "read_file", {"ws": "project", "path": long_rel})
+    assert e.value.code == "INVALID_ARGUMENT"
+
+def test_policy_83_tail_allowed(env, ws):
+    # 8.3-numeric-tail НЕ блокируем (решение Session 8)
+    gw, _, _ = env
+    (ws / "backup~2.txt").write_bytes(b"x")
+    r = call(gw, "read_file", {"ws": "project", "path": "backup~2.txt"})
+    assert r["status"] == "ok"
+
+def test_policy_missing_dirs(env, ws):
+    gw, _, _ = env
+    real = gw.policy.resolve("project", "a/b/c")
+    out = gw.policy.missing_dirs("project", real)
+    assert out == ["a", "a/b", "a/b/c"]

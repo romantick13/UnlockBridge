@@ -1,6 +1,25 @@
 # src/store.py — SQLite: транзакции + аудит, WAL, миграции по user_version.
 # Singleton-lock: host открывает базу с exclusive=True — второй живой
 # процесс на ту же базу получает RuntimeError, а не тихие гонки в WAL.
+#
+# v1.5.2 [mkdir/created_dirs] — миграция v4:
+#  - target_relpath TEXT: путь mkdir-операции. Семантическое разделение
+#    (Perplexity/DeepSeek): new_content — байты файла (create/overwrite),
+#    target_relpath — путь каталога (mkdir). Не переиспользуем new_content
+#    как контейнер пути (semantic overload ломает recovery/diff/audit).
+#  - dirs_count INTEGER NOT NULL DEFAULT 0: сколько каталогов создаёт
+#    операция (mkdir=1, write_file=len(created_dirs), старые строки=0).
+#    База max_dirs-бюджета: считается SUM по committed (OPS-9:
+#    reject/conflict не сжигают бюджет).
+#  - new_sha256 становится nullable: для mkdir хеш не имеет смысла
+#    (Perplexity: «sha(rel_path) — не hash состояния ФС»); recovery для
+#    mkdir — через isdir, не через sha-сравнение (gateway, коммит (б)).
+#  - CHECK-инварианты: mkdir ⇒ new_content/new_sha256/base_sha256 NULL,
+#    target_relpath NOT NULL; create/overwrite ⇒ target_relpath NULL.
+#    НЕ ставим new_content NOT NULL для create/overwrite: finish() обнуляет
+#    контент у финальных статусов — committed-строки легально NULL.
+#  - token CHECK (!= '') — Кими: при пересоздании таблицы инвариант
+#    теряется бесплатно; фиксируем в v4.
 import atexit
 import json
 import os
@@ -10,14 +29,17 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # v2 — историческая форма схемы. DDL ниже — именно она; свежая база честно
-#   проходит шаг 2, затем шаг 3 (отдельной «v3-формы в DDL» нет сознательно:
-#   миграция тестирует ровно тот shape, что был в природе).
+#   проходит шаг 2, затем шаг 3, затем шаг 4 (отдельной «v4-формы в DDL» нет
+#   сознательно: миграции тестируют ровно те shape, что были в природе).
 # v3 — + tx.new_size INTEGER; new_content становится nullable: finish()
-#   обнуляет контент у финальных статусов (база не пухнет), бюджет при этом
-#   живёт в new_size, а не в LENGTH(new_content). SQLite не умеет
-#   ALTER COLUMN → переход делается пересозданием таблицы.
+#   обнуляет контент у финальных статусов. SQLite не умеет ALTER COLUMN →
+#   пересоздание таблицы.
+# v4 — [mkdir] + tx.target_relpath TEXT (путь mkdir-операции), +
+#   dirs_count INTEGER (каталогов создаёт операция), + token CHECK,
+#   new_sha256 nullable (mkdir не имеет хеша состояния), CHECK-инварианты
+#   по kind. mkdir-в-finish: контент и так NULL — finish() не меняется.
 DDL = """
 CREATE TABLE IF NOT EXISTS tx(
   tx_id        TEXT PRIMARY KEY,
@@ -54,9 +76,41 @@ _V3_COLS = """
   created_at   REAL NOT NULL,  expires_at REAL NOT NULL,  committed_at REAL
 """
 
+# v4-форма: [mkdir] target_relpath + dirs_count + token CHECK +
+# new_sha256 nullable + CHECK-инварианты по kind
+_V4_COLS = """
+  tx_id        TEXT PRIMARY KEY,
+  task_id      TEXT NOT NULL,  call_id TEXT NOT NULL,  token TEXT NOT NULL
+      CHECK (token != ''),
+  ws           TEXT NOT NULL,  rel_path TEXT NOT NULL,  abs_path TEXT NOT NULL,
+  kind         TEXT NOT NULL CHECK(kind IN ('create','overwrite','mkdir')),
+  base_sha256  TEXT,  base_size INTEGER,  base_mtime_ns INTEGER,
+  new_content  BLOB,  new_sha256 TEXT,
+  new_size     INTEGER,
+  target_relpath TEXT,
+  dirs_count   INTEGER NOT NULL DEFAULT 0,
+  auto_ok      INTEGER NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'prepared'
+    CHECK(status IN ('prepared','committed','rejected_by_user',
+                     'conflict','expired','cancelled')),
+  created_at   REAL NOT NULL,  expires_at REAL NOT NULL,  committed_at REAL,
+  CHECK (
+    (kind = 'mkdir'
+       AND new_content IS NULL
+       AND new_sha256 IS NULL
+       AND base_sha256 IS NULL
+       AND target_relpath IS NOT NULL
+       AND target_relpath != ''
+       AND dirs_count = 1)
+    OR
+    (kind IN ('create','overwrite')
+       AND target_relpath IS NULL)
+  )
+"""
+
 
 def _migrate_v3(db):
-    # Атомарно: rebuild + backfill new_size + очистка контента — один проход.
+    # v2 → v3: rebuild + backfill new_size + очистка контента у финальных.
     # Упало на середине → ROLLBACK → user_version остаётся 2 → повтор позже.
     db.execute("BEGIN")
     try:
@@ -83,7 +137,40 @@ def _migrate_v3(db):
         raise
 
 
-_MIGRATIONS = {2: lambda db: db.executescript(DDL), 3: _migrate_v3}
+def _migrate_v4(db):
+    # v3 → v4: [mkdir] rebuild + target_relpath=NULL + dirs_count=0 для
+    # старых строк (все они create/overwrite). Тот же паттерн атомарности,
+    # что v2→v3. Упало → ROLLBACK → user_version остаётся 3.
+    db.execute("BEGIN")
+    try:
+        db.execute(f"CREATE TABLE tx_v4({_V4_COLS})")
+        db.execute("""
+            INSERT INTO tx_v4(tx_id,task_id,call_id,token,ws,rel_path,abs_path,
+                kind,base_sha256,base_size,base_mtime_ns,new_content,new_sha256,
+                new_size,target_relpath,dirs_count,auto_ok,status,
+                created_at,expires_at,committed_at)
+            SELECT tx_id,task_id,call_id,token,ws,rel_path,abs_path,
+                kind,base_sha256,base_size,base_mtime_ns,
+                CASE WHEN status='prepared' THEN new_content END,
+                new_sha256, new_size,
+                NULL, 0,
+                auto_ok,status,created_at,expires_at,committed_at
+            FROM tx
+            """)
+        db.execute("DROP TABLE tx")
+        db.execute("ALTER TABLE tx_v4 RENAME TO tx")
+        db.execute("CREATE INDEX IF NOT EXISTS i_task ON tx(task_id, status)")
+        db.execute("CREATE INDEX IF NOT EXISTS i_exp  ON tx(status, expires_at)")
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+
+
+_MIGRATIONS = {2: lambda db: db.executescript(DDL),
+               3: _migrate_v3,
+               4: _migrate_v4}
 
 
 # ==================== singleton lock (best-effort) ====================
@@ -149,7 +236,7 @@ class _SingletonLock:
                 return
             if _pid_alive(pid):
                 raise RuntimeError(
-		    f"another mcpbridge host holds the db (pid={pid},"
+                    f"another mcpbridge host holds the db (pid={pid},"
                     f" lock={self.path}); если он завис — убей процесс")
             try:                       # мёртвый pid или мусор → перехват
                 self.path.unlink()
@@ -191,7 +278,7 @@ class TxStore:
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("PRAGMA busy_timeout=10000")
         self._migrate()
-        self._assert_v3_shape()
+        self._assert_v4_shape()
 
     def _release_lock(self):
         if self._lock is not None:
@@ -219,14 +306,20 @@ class TxStore:
             _MIGRATIONS[step](self.db)
             self.db.execute(f"PRAGMA user_version={step}")
 
-    def _assert_v3_shape(self):
-        # Битая старая миграция (NOT NULL ещё жив при user_version=3) —
-        # упасть сразу с понятным сообщением, не ждать IntegrityError.
-        for col in self.db.execute("PRAGMA table_info(tx)").fetchall():
-            if col["name"] == "new_content" and col["notnull"]:
+    def _assert_v4_shape(self):
+        # sqlite3.Row не имеет .get() — индексация + проверка наличия.
+        cols = {c["name"]: c for c in
+                self.db.execute("PRAGMA table_info(tx)").fetchall()}
+        nc = cols.get("new_content")
+        if nc is not None and nc["notnull"]:
+            raise sqlite3.DatabaseError(
+                "tx.new_content is NOT NULL at schema v4 — база повреждена "
+                "старой миграцией; переименуй или удали файл базы")
+        for name in ("target_relpath", "dirs_count"):
+            if name not in cols.keys():
                 raise sqlite3.DatabaseError(
-                    "tx.new_content is NOT NULL at schema v3 — база повреждена "
-                    "старой миграцией; переименуй или удали файл базы")
+                    f"tx.{name} missing at schema v4 — миграция v4 не "
+                    "применилась; переименуй или удали файл базы")
 
     @contextmanager
     def immediate(self):
@@ -245,7 +338,10 @@ class TxStore:
             (time.time(),))
 
     def insert(self, *, ttl: float, **f) -> dict:
-        """Вставляет prepared-tx, возвращает готовую строку (dict)."""
+        """Вставляет prepared-tx, возвращает готовую строку (dict).
+        v1.5.2: для kind='mkdir' caller передаёт target_relpath + dirs_count=1
+        и НЕ передаёт new_content/new_sha256/base_sha256 (CHECK-инвариант).
+        Для write_file: dirs_count=len(created_dirs), target_relpath нет."""
         tx_id = "tx-" + uuid.uuid4().hex[:12]
         if "new_size" not in f and f.get("new_content") is not None:
             f["new_size"] = len(f["new_content"])
@@ -263,7 +359,8 @@ class TxStore:
 
     def finish(self, tx_id, to, committed_at=None) -> bool:
         """prepared → FINAL, однонаправленно, атомарно. Контент обнуляется:
-        hash-триаж уже прошёл, BLOB больше никому не нужен."""
+        hash-триаж уже прошёл, BLOB больше никому не нужен. Для mkdir
+        new_content и так NULL — UPDATE безвреден."""
         cur = self.db.execute(
             "UPDATE tx SET status=?, committed_at=?, new_content=NULL"
             " WHERE tx_id=? AND status='prepared'",
@@ -286,3 +383,12 @@ class TxStore:
         return self.db.execute(
             "SELECT COUNT(*) FROM tx WHERE task_id=? AND status='prepared'",
             (task_id,)).fetchone()[0]
+
+    def dirs_used(self, task_id):
+        """Каталоги, созданные в рамках задачи (committed: mkdir=1,
+        write=созданные уровни). Для max_dirs-бюджета. Только committed:
+        reject/conflict не сжигают бюджет (OPS-9)."""
+        r = self.db.execute(
+            "SELECT COALESCE(SUM(dirs_count),0) FROM tx"
+            " WHERE task_id=? AND status='committed'", (task_id,)).fetchone()
+        return r[0] if r else 0

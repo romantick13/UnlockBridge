@@ -8,7 +8,7 @@ Works with any MCP-compatible client (Cherry Studio, bridges, IDE agents)
 via SSE transport. Search/RAG layer intentionally excluded — pair it with
 your own MCP knowledge server if needed.
 
-v1.2 [rev-Kimi-7, fixes 1/2/11]:
+v1.2 [fixes 1/2/11]:
   - fix-1 (БЛОКЕР): CORS fail-closed. Было: ALLOWED_ORIGINS or ["*"] —
     пустой whitelist давал ACAO:* → drive-by чтение read_allowed файлов
     любым сайтом из браузера владельца (REQUIRE_TOKEN по умолчанию OFF).
