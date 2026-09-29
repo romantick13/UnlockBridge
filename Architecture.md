@@ -3,9 +3,10 @@
 UnlockBridge — human-gated local tools for browser AI. The model proposes; the human disposes.
 
 Current version: v1.5 (routing guard, read-only MCP server, config limits, full trace).
+
 1. Purpose
 
-A bridge between browser-based AI assistants (GLM, DeepSeek, Perplexity — any chat interface, no API keys) and local MCP-compatible servers. Gives AI access to local tools — file reading/writing, directory listing, search — with multi-layer protection against untrusted models.
+A bridge between browser-based AI assistants (GLM, DeepSeek, Perplexity — browser-based chats without API keys) and local MCP-compatible servers. Gives AI access to local tools — file reading/writing, directory listing, search — with multi-layer protection against untrusted models.
 
 Core principle: The model is an untrusted planner. Prompts are not security. All privileges are separated between independent components; every write goes through a human gate; every decision is recorded.
 
@@ -19,7 +20,7 @@ Product contract:
 
 ┌─────────────────────────────────────────────────────────────┐
 │ BROWSER AI (GLM @ chat.z.ai / DeepSeek / Perplexity —       │
-│              any chat via adapter, no API keys)             │
+│              browser-based chats via adapter, no API keys)  │
 │                                                             │
 │  Writes: [mcp-call] {pretty json} [/mcp-call]               │
 │  Reads:  [tool-result call_id=…] … <<<BEGIN DATA>>> …       │
@@ -299,13 +300,13 @@ Format note: `[mcp-call]` brackets instead of triple backticks — backticks dis
 
 ## 9. Why Not Alternatives
 
-| Solution | Why not |
-|---|---|
-| Claude Code / Copilot | Paid subscription; doesn't work with free browser chats |
-| WebBrain / Vessel / Comet | "External agent controls the browser" — opposite direction |
-| Full MCP SDK servers | Require Docker/Python stack; we are a GUI app with browser AI |
-| Direct MCP write servers | No human gate — violates the core contract (see CVE-2025-68143/44/45, GitHub MCP data heist) |
-| Docker-required stacks | UnlockBridge is lightweight, local, no Docker needed |
+| Solution                  | Why not                                                                                     |
+|---------------------------|---------------------------------------------------------------------------------------------|
+| Claude Code / Copilot     | Paid subscription; doesn't work with free browser chats                                     |
+| WebBrain / Vessel / Comet | "External agent controls the browser" — opposite direction                                  |
+| Full MCP SDK servers      | Require Docker/Python stack; we are a GUI app with browser AI                               |
+| Direct MCP write servers  | No human gate — violates the core contract (see CVE-2025-68143/44/45, GitHub MCP data heist)|
+| Docker-required stacks    | UnlockBridge is lightweight, local, no Docker needed                                        |
 
 ---
 

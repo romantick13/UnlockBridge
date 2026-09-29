@@ -1,11 +1,11 @@
-# src/policy.py — граница угроз v1.5.2: недоверенная модель и prompt injection.
+# src/policy.py — граница угроз v1.5.3: недоверенная модель и prompt injection.
 # НЕ локальный конкурирующий процесс (reparse-hardening — M5).
 # Инвариант развёртывания: workspace не содержит junction/symlink переходов.
 # Отсутствующие корни workspace допустимы (создаются при первой записи);
 # reparse point на корне — fail-fast (проверка на СЫРОМ пути, до resolve:
 # resolve() развернул бы junction в цель, и проверка прошла бы мимо).
 #
-# v1.5.2 [mkdir/created_dirs]:
+# v1.5.3 [mkdir/created_dirs]:
 #  - MAX_COMPONENT / MAX_REL_PATH — лимиты длины (владелец: 100/200);
 #  - 8.3-numeric-tail (con~1 — да, backup~2.txt — нет) — запрет в resolve;
 #  - missing_dirs(ws, real) — публичный хелпер для gateway:
@@ -33,7 +33,7 @@ RESERVED = ({"con", "prn", "aux", "nul"}
 def _isjunction(p) -> bool:
     return hasattr(os.path, "isjunction") and os.path.isjunction(p)  # py3.12+
 
-# [v1.5.2] 8.3-numeric-tail: base~N или base~N.ext (N=1-3 цифры).
+# [v1.5.3] 8.3-numeric-tail: base~N или base~N.ext (N=1-3 цифры).
 # backup~2.txt — НЕ 8.3 (base "backup~2" не оканчивается на ~N); con~1 — да.
 
 class Policy:
@@ -92,7 +92,7 @@ class Policy:
                                    f"component too long (>{MAX_COMPONENT})")
             if p.split(".", 1)[0].lower() in RESERVED:
                 raise PolicyDenied("INVALID_ARGUMENT", f"reserved device name {p!r}")
-            # 8.3-numeric-tail НЕ блокируем (v1.5.2): 'backup~2.txt' (юзерский)
+            # 8.3-numeric-tail НЕ блокируем (v1.5.3): 'backup~2.txt' (юзерский)
             # и 'BACKUP~2.TXT' (8.3-тень) неразличимы эвристикой; решение Session 8
         if any(p.lower() in self.deny_dirs for p in parts):
             raise PolicyDenied("POLICY_DENIED", "denied directory in path")
@@ -107,7 +107,7 @@ class Policy:
         return real
 
     def missing_dirs(self, ws: str, real: Path) -> list:
-        """[v1.5.2] Несуществующие каталоги цепочки от корня workspace до real
+        """[v1.5.3] Несуществующие каталоги цепочки от корня workspace до real
         (включая real для mkdir; write использует real.parent — caller решает).
         Пути — posix-style от корня. Для created_dirs (write) и STRICT-1
         (mkdir: len()==1)."""
@@ -121,7 +121,7 @@ class Policy:
         return out
 
     def missing_dirs(self, ws: str, real: Path) -> list:
-        """[v1.5.2] Несуществующие каталоги цепочки от корня workspace до real
+        """[v1.5.3] Несуществующие каталоги цепочки от корня workspace до real
         (для created_dirs в write и STRICT-1-уровень в mkdir)."""
         root = self.roots[ws]
         rel = real.relative_to(root)

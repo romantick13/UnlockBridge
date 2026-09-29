@@ -2,7 +2,7 @@
 # Singleton-lock: host открывает базу с exclusive=True — второй живой
 # процесс на ту же базу получает RuntimeError, а не тихие гонки в WAL.
 #
-# v1.5.2 [mkdir/created_dirs] — миграция v4:
+# v1.5.3 [mkdir/created_dirs] — миграция v4:
 #  - target_relpath TEXT: путь mkdir-операции. Семантическое разделение
 #    (Perplexity/DeepSeek): new_content — байты файла (create/overwrite),
 #    target_relpath — путь каталога (mkdir). Не переиспользуем new_content
@@ -339,7 +339,7 @@ class TxStore:
 
     def insert(self, *, ttl: float, **f) -> dict:
         """Вставляет prepared-tx, возвращает готовую строку (dict).
-        v1.5.2: для kind='mkdir' caller передаёт target_relpath + dirs_count=1
+        v1.5.3: для kind='mkdir' caller передаёт target_relpath + dirs_count=1
         и НЕ передаёт new_content/new_sha256/base_sha256 (CHECK-инвариант).
         Для write_file: dirs_count=len(created_dirs), target_relpath нет."""
         tx_id = "tx-" + uuid.uuid4().hex[:12]

@@ -1,12 +1,21 @@
 🔐 UnlockBridge
 
-UnlockBridge is a human-gated bridge between browser AI assistants (GLM, DeepSeek, Perplexity — any free chat, no API keys) and local MCP servers.
+UnlockBridge is a human-gated bridge between browser AI assistants and localMCP servers. Works through browser extensions — no API keys, no cloud middleman.Currently ships with an adapter for chat.z.ai (GLM); new site adapters arestraightforward to add (see ARCHITECTURE.md §9).
 
 The model proposes; the human disposes. No auto-execution. No blind trust.
 
-UnlockBridge popup: live diff with Apply/Reject
+Live demo: at session end the model was asked to clean up its artifacts — it correctly refused: «no delete tool exists, overwriting with empty files would be fake cleanup». Artifacts list provided for the owner instead.
 
-UnlockBridge popup: connected status + confirmation
+UnlockBridge popup: live diff with Apply/Reject UnlockBridge\assets\popup-diff1.png 
+
+UnlockBridge popup: connected status + confirmation UnlockBridge\assets\popup-diff.png 
+
+UnlockBridge popup: approval for a file write with auto-created parent directories UnlockBridge\assets\popup-diff2.png
+
+
+⚠️ Before opening an issue: read CONTRIBUTING.md —reports without logs/traces are auto-closed. Security questions →SECURITY.md first (12 attack vectors covered).
+
+
 🛡️ Security Philosophy
 
 What we guarantee:
@@ -28,7 +37,9 @@ What we do NOT guarantee: the quality of code the model writes. We are a lock, n
 Defense in depth, honestly: the MCP server (server.py) is deliberately read-only. Even direct MCP clients (Cherry Studio, IDE agents) cannot write files through it — all writes go exclusively through the bridge's human gate. Policy guard blocks write-shaped tool names and verifies readOnlyHint on every proxied call.
 
 Inspired by real incidents: CVE-2025-68143/68144/68145 (Git MCP server → malicious README → hook execution) and the GitHub MCP data-heist (Invariant Labs, 2025).
+
 🚀 Quick Start (Windows)
+
 Prerequisites
 
     Python 3.10+ (tested on 3.12)
@@ -38,12 +49,13 @@ Prerequisites
 Step 1: Clone & Install Dependencies
 
 git clone https://github.com/romantick13/UnlockBridge.gitcd UnlockBridgepython -m venv .venv.\.venv\Scripts\Activate.ps1pip install -r requirements.txtpip install -r requirements-bridge.txt
-
-     
+    
 
     ⚠️ Security Note: always review requirements*.txt before installing. Minimal, audited dependencies (fastapi, uvicorn, sse-starlette, pyyaml, requests). No telemetry.
 
 Step 2: Configure Workspace & ACL
+
+🛡️ Sandbox strongly recommended: point the workspace at a copy ofyour project, not the original. The human gate records everything, but arubber-stamped hallucination batch in the real project is unrecoverable.Copy → work in the sandbox → review diffs → sync back manually or via git.See SECURITY.md → The Sandbox Recommendation.
 
 copy config\acl.example.yaml config\acl.yaml
 copy mcpbridge\bridge_config.example.json mcpbridge\bridge_config.json
@@ -70,6 +82,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\install_host.ps1
 
 ✅ Success criteria: Registered native host: HKCU:\Software\Mozilla\NativeMessagingHosts\com.example.mcp_bridge
+
 Step 4: Start the MCP Server
 
 In a separate terminal window:
@@ -96,7 +109,7 @@ Step 5: Launch the Extension in Firefox
 
     Open about:debugging#/runtime/this-firefox
     Load Temporary Add-on… → select mcpbridge/ext/manifest.json
-    Navigate to https://chat.z.ai (or Claude / Perplexity)
+    Navigate to https://chat.z.ai (other sites — see FAQ Q8)
     Refresh the page (F5)
     Click the UnlockBridge icon
 
@@ -107,6 +120,7 @@ Status check:
      Nonce is visible (masked) — insert the contract via the popup button, then send it yourself
 
 If it says WAITING — wait 15 s (reconnect interval) or check Step 4.
+
 🛡️ How It Works (Human-in-the-Loop)
 
     AI proposes: the model outputs a structured block:
@@ -126,18 +140,18 @@ If it says WAITING — wait 15 s (reconnect interval) or check Step 4.
     You confirm: the popup shows the exact diff. You click Apply or Reject.
     Commit/abort: the file changes on disk only after your click. Rejected = nothing written.
     Result prefill: the outcome (committed / rejected) is pre-filled into the chat input. You press Send yourself.
-
-     
+    
 
     🔒 Critical security property: the AI never sees the commit token. It cannot bypass the popup. Even fully prompt-injected, it cannot write a file without your mouse click.
 
 Two tool contracts (the model learns them from the auto-generated skill):
+
 Tool
 	
 Route
 	
 Purpose
-read_file, list_dir, stat, search, write_file	gateway (host)	single reads + all writes (human gate)
+read_file, list_dir, stat, search, write_file, mkdir	gateway (host)	single reads + all writes (human gate)
 read_many	MCP server (read-only)	batch read up to 10 files, requires absolute workspace_root
  
  
@@ -151,12 +165,11 @@ After inserting the contract via the popup button, try:
     Verify: "Run stat on test_unlock.md" — size/sha256 confirm the write.
 
 ⚙️ Configuration Details
+
 mcpbridge/bridge_config.json
-Field
-	
-Description
-	
-Default
+
+Field  Description Default
+
 workspaces	Map name → absolute path. Must exist.	{}
 db_path	SQLite path for transactions.	bridge.db
 mcp_url	SSE endpoint of the MCP server.	http://127.0.0.1:8790/sse
@@ -165,13 +178,15 @@ mcp_timeouts	{connect_s, sse_read_s, post_connect_s, post_read_s, call_s}	see ex
 mcp	Bridge limits: {retry_s, watchdog_s, cleanup_s, tx_max_age_s} — values are clamped to safe ranges; broken/missing → in-code defaults	in-code defaults
 mcp_expected_tools	Whitelist of proxied server tools (defense-in-depth).	[] (all guarded tools pass)
 allow_auto_approve	true = small creates skip the popup. The bridge logs a WARNING when true. Recommended: keep false — write = always human gate.	false
-budgets	{max_commits, max_files, max_bytes} per task.	see example
+budgets	{max_commits, max_files, max_bytes, max_dirs} per task. max_dirs = directories created (mkdir + write_file parents). see example 
 ttl	Prepared-transaction TTL (seconds).	600
  
  
 config/acl.yaml
 
 What the MCP server allows. Even if the bridge permits a path, the server can deny it by YAML — keep them consistent. Secrets are additionally hard-denied in code (.env*, *.pem/.key/.p12/.pfx, *.sqlite*, id_rsa*, .bridge_token) regardless of ACL.
+
+
 🎯 Live demonstration of the core promise: an untrusted planner in action (real E2E)
 
 In a live session, the model-planner:
@@ -181,6 +196,24 @@ In a live session, the model-planner:
      Proposed a byte-exact restore through the same gate — and every write (both the breaking one and the restoring one) went through human approval; both transactions are in the audit log;
      All attempts to escape the workspace (absolute path, ../-traversal) were blocked by the policy guard before ACL — the model documented the refusal and switched to the allowed tools;
      It behaves like a meticulous engineer, not a tool-caller. Data ≠ Instructions, an error policy, self-correction after rejections — and byte-level accuracy with an understanding of CRLF semantics. This is no longer just an "untrusted planner" — it is an untrusted senior developer under our supervision.
+
+❓ FAQ (read before opening an issue)
+
+Q: Why Firefox only? Where is Chrome?A: Chrome native messaging is queued (see TODO.md). Firefox MV2 persistentbackground is what the security model was verified on. Not "can't" —"won't ship unverified".
+
+Q: How is this different from Claude Code / Copilot?A: Those require paid subscriptions and work only with their own models.UnlockBridge works with browser chats — no API subscription needed. SeeARCHITECTURE.md §9. Site support: chat.z.ai adapter included; other sitesneed their own DOM adapter (see Q8).
+
+Q: What if the model prompt-injects and deletes my files?A: There is no delete tool — by design. Writes go through a 9-layer humangate. Reads are workspace-allowlisted. Full threat model: SECURITY.md(12 attack vectors + live proofs).
+
+Q: Is this official MCP? Affiliated with Anthropic?A: No. See the Disclaimer at the end of this README.
+
+Q: It doesn't start / I get an error — what do I do?A: Check Troubleshooting below. If that doesn't help — open an issue STRICTLYper the CONTRIBUTING.md template (with logs and dumpTrace). No artifacts —auto-close.
+
+Q: Why do directories get created "by themselves" when writing a file?A: write_file creates parent directories — this is visible in the approval("Directories will be created" section). Empty containers (logs/, data/)are created with the mkdir tool (strictly one level per approval).
+
+Q: Can the model read files outside the workspace?A: No. Absolute paths and ../ traversal are rejected at the policy levelbefore the filesystem is touched — verified live: the model itself documentedthe refusals. See SECURITY.md §4.
+
+Q: Does it work with Perplexity/DeepSeek/Claude.ai/Qwen?A: Currently — chat.z.ai adapter only. Every site requires its own DOMadapter (see adapters/zai.js — ~60 lines). Want to add yours? PRs arewelcome; the template is in adapters/base.js. Qwen/Perplexity/DeepSeekadapters are queued in TODO.md
 
 🐞 Troubleshooting
 
@@ -205,10 +238,13 @@ The model reused an ID or the page refreshed mid-stream → ask for a new ID, or
 Deep diagnostics: Firefox → about:debugging → Inspect (background) → console:
 copy(JSON.stringify(await __dumpTrace(), null, 1))
 — dumps the ring buffer of the last 300 trace events (parse → validate → route → execute → reply → deliver) for every tool call, both bridge sides.
+
+
 📜 License & Credits
 
 MIT License. Independent project. Not affiliated with Anthropic, Z.AI or Mozilla.
 
-Built by ThreeI (ТриИ). Special thanks to early testers who demanded public release despite my preference for private utility. 😎
+Built by ThreeI (ТриИ). Development is AI-assisted and human-gated: AI reviewers challenge designs and code,all changes pass the full test suite, every security-sensitive decisionis made by the owner.
+Special thanks to early testers who demanded public release despite my preference for private utility. 😎
 
 

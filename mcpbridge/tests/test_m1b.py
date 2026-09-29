@@ -297,7 +297,7 @@ def test_missing_root_reparse_still_fails(tmp_path):
     finally:
         os.rmdir(str(tmp_path / "link"))
 
-# === [v1.5.2] policy-валидация: длины, 8.3-нет, missing_dirs ===
+# === [v1.5.3] policy-валидация: длины, 8.3-нет, missing_dirs ===
 
 def test_policy_component_length(env, ws):
     gw, _, _ = env

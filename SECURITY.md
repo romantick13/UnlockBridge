@@ -3,6 +3,7 @@
 UnlockBridge is a human-gated bridge between untrusted browser AI and trusted local filesystems. Every component is classified by trust level, and privileges are granted via the least-privilege principle.
 
 UnlockBridge — гейт между недоверенным браузерным ИИ и доверенной локальной файловой системой. Каждый компонент классифицирован по уровню доверия, права выдаются по принципу наименьших привилегий.
+
 Threat Model / Модель угроз
 
 Core Principle: The model is an untrusted planner. Prompts are not security. Policy is security. Data is never instructions. Humans are the final authority for writes.
@@ -17,9 +18,10 @@ The contract / Контракт:
     Don't let strangers at your computer / Не пускайте к компу посторонних.
 
 Trust Boundaries / Границы доверия
+
 Component	Trust Level	Max Privileges
-Chat page (z.ai, Perplexity, …) / Чат-страница	UNTRUSTED	Display text only / Только отображать текст
-Model (GLM, DeepSeek, …) / Модель	UNTRUSTED	Write [mcp-call] blocks; read results / Писать блоки; читать результаты
+Chat page (z.ai, …) / Чат-страница	UNTRUSTED	Display text only / Только отображать текст
+Model (any chat via adapter; currently GLM @ chat.z.ai) / Модель (любой чат через адаптер; сейчас GLM @ chat.z.ai) / UNTRUSTED / Write [mcp-call] blocks; read results / Писать блоки; читать результаты 
 content.js (extension DOM)	SEMI-TRUSTED	Parse DOM, deliver to background
 background.js (extension)	TRUSTED	Port ownership, tokens, routing, budgets
 Popup (extension UI)	TRUSTED	Confirmations, contract insert
@@ -27,6 +29,7 @@ Host (native messaging)	TRUSTED	Filesystem via gateway/policy
 MCP Server (read-only)	TRUSTED	Read-only disk access under its own ACL / Только чтение под собственным ACL
 
 Key insight / Ключевое: The model does not see the commit token or tx_id. The model cannot approve its own write — the approve path lives exclusively in the trusted popup. / Модель не видит токен коммита и tx_id. Модель не может одобрить собственную запись — путь одобрения живёт исключительно в доверенном попапе.
+
 Defense Principles / Принципы защиты
 
     Model = Untrusted Planner. Never rely on prompt engineering for security boundaries. Enforce limits in code (background.js, host.py).
@@ -45,7 +48,27 @@ Defense Principles / Принципы защиты
 
     Запрет по умолчанию. Всё, что явно не разрешено, заблокировано. Нечитаемый конфиг = deny-all (fail-closed), а не тихая деградация.
 
+🛡️ The Sandbox Recommendation / Рекомендация песочницы (strongly advised / настоятельно рекомендуется)
+
+Never point a workspace directly at your precious project. / Никогда не давайте модели доступ сразу в каталог своего основного проекта.
+
+Instead / Вместо этого:
+
+    Make a copy of the project into a dedicated directory (e.g. D:/Projects/MyApp-sandbox/). / Сделайте копию проекта в выделенный каталог.
+    Point workspaces.project (bridge_config.json) and read_allowed (acl.yaml) at the copy. / Настройте workspace и ACL на копию.
+    Let the model work only there. / Пускайте модель только туда.
+    Review the diffs, apply, then manually sync accepted changes back to the real project (or via git: copy → branch → diff → merge). / Ревьюите диффы, применяйте, затем вручную переносите принятые изменения в реальный проект (или через git: копия → ветка → diff → merge).
+
+Why / Почему:
+
+    The human gate guarantees every write is approved and recorded — but if you approve a hallucinated garbage batch in a fit of rubber-stamping, your real project is gone. / Гейт гарантирует, что каждая запись одобрена и зафиксирована — но если вы в режиме резинового штампа одобрите галлюцинаторную пачку, ваш реальный проект уничтожен.
+    A sandbox turns worst-case model behavior from «проект разрушен» into «удалить копию и начать заново». / Песочница превращает худший сценарий из «проект разрушен» в «удалить копию и начать заново».
+    Cost: one robocopy + one sync per session. Benefit: the model can glitch, hallucinate, or be prompt-injected — your original is untouchable. / Цена: один robocopy и одна синхронизация за сессию. Выгода: модель может глючить, галлюцинировать или быть под инъекцией — оригинал неприкосновенен.
+    Author's note / Примечание автора: это настоятельный совет, не требование — мы замок, а не нянька. Но из всех пунктов этого документа именно этот спасает проект чаще всего. 
+    It also protects from your own mistakes: rubber-stamped approvals,misread diffs, «а я думал это тестовый файл». Human factor is the onlyattack vector no code can patch. / Это защищает и от собственных ошибок:одобренные не глядя пачки, неверно прочитанные диффы, «а я думал этотестовый файл». Человеческий фактор — единственный вектор, который непатчится кодом.
+
 Attack Vectors & Mitigations / Векторы атак и меры защиты
+
 1. Prompt Injection via File Content / Prompt-инъекция через содержимое файлов
 
 Vector / Вектор: Model reads a file containing hidden instructions and attempts to execute them. / Модель читает файл со скрытыми инструкциями и пытается их выполнить.
@@ -96,7 +119,7 @@ Mitigation / Защита:
 
     The server is read-only by design — no write tools exist on it at all; even direct MCP clients cannot write through it. / Сервер намеренно read-only — write-тулов нет вовсе; даже прямые клиенты не могут писать.
     Routing guard, three checks: canonical name (^[a-z0-9_]{1,64}$) + write-hint regex (write/put/set/create/append/delete/…/install) + mandatory readOnlyHint: true — checked at connect AND re-checked at every call against the stored manifest. / Гвард в три проверки, при коннекте И на каждом вызове по хранимому манифесту.
-    mcp_expected_tools whitelist (optional config). / Белый список тулов (опционально).
+    mcp_expected_tools whitelist (optional config). / Белый список тулов (опционально).Note / Примечание: mkdir (and all gateway tools) never enter the routing decision at all — they are gateway-only by TOOLSET membership; the guard protects only the read-only proxy path. / mkdir (и все gateway-тулы) вообще не входят в routing-решение — они gateway-only по членству в TOOLSET; гвард защищает только read-only прокси-путь.
     Regression tests: reordering route branches or re-adding a write tool is caught by the suite. / Регресс-тесты ловят перестановку веток и возврат write-тула.
     Motivated by real incidents: CVE-2025-68143/68144/68145 (Git MCP → malicious README → hook execution), GitHub MCP data heist (Invariant Labs, 2025). / Мотивировано реальными инцидентами.
 
@@ -162,8 +185,25 @@ Mitigation / Защита:
     File reads use explicit decode fallback (utf-8 → cp1251 → replace). / Чтение файлов с явным fallback.
     Byte-level integrity: stat exposes sha256; the model can (and did) detect CRLF/LF mismatches byte-for-byte. / Байтовая целостность: stat показывает sha256; модель может (и умеет) ловить рассинхрон CRLF/LF.
 
+13. Directory Creation Abuse / Злоупотребление созданием каталогов
+
+Vector / Вектор: Model creates misleading directory structures (name squatting: src/utils.py/ breaks future write_file src/utils.py); deep trees exhausting budgets; directories used as social-engineering decoration. / Модель создаёт вводящие в заблуждение структуры каталогов (name squatting ломает будущие записи; глубокие деревья истощают бюджеты; каталоги как украшение для соц-инженерии).
+
+Mitigation / Защита:
+
+    mkdir через тот же 2PC: diff («+ создан каталог») → human approval → commit. / Через тот же гейт с подтверждением.
+    STRICT one level per approval — parents никогда не создаются неявно тулом mkdir. / Строго один уровень за подтверждение.
+    max_dirs budget (separate from max_files), counted on committed only; reject/conflict do not burn it. / Отдельный бюджет, считается по committed.
+    write_file parents are an explicit, approved exception from the one-level rule: forecast shown in the approval («Каталоги будут созданы»), reserved in max_dirs, hard limit 5 per write, audited per level. / Родители write_file — явное исключение из B1, утверждённое владельцем.
+    Policy guard applies in full: workspace containment, Win32 reserved names, junction/symlink fail-fast (raw-path check). / Policy-гвард применяется полностью.
+    Residual risk: name squatting (src/utils.py/) is legitimate-looking; documented in the skill as anti-pattern. / Name squatting выглядит легитимно; задокументировано в скилле как анти-паттерн.
+
+
+
 Residual Risks / Остаточные риски
+
 Risk / Риск	Severity	Comment / Комментарий
+
 OS-level compromise (rootkit/keylogger) / Компрометация ОС	Critical / Критический	No software can protect against full owner-level compromise. / Никакое ПО не защитит от компромита уровня владельца.
 Malicious extension in same browser / Вредоносное расширение	Medium / Средний	Relies on browser isolation. / Полагается на изоляцию браузера.
 ReDoS (exotic patterns) / Экзотические паттерны	Low / Низкий	Heuristics mitigate; full timeout engine on roadmap. / Эвристики смягчают; полный движок в дорожной карте.
@@ -173,7 +213,7 @@ Native messaging abuse / Злоупотребление native messaging	Low / �
 Encoding artifacts / Артефакты кодировок	Low / Низкий	Fallback decoding may produce ? characters. / Fallback может дать ? вместо падения.
 Deliberate owner approval of harmful content / Осознанное одобрение владельцем вредоносного контента	By design / By design	The gate guarantees the decision is human and recorded; it cannot guarantee the decision is wise. Пентесты, ревью, бриффинги — ответственность владельца. / Гейт гарантирует, что решение — человеческое и зафиксированное; он не гарантирует его мудрости.
 What UnlockBridge Does NOT Protect Against / Чего НЕ защищает UnlockBridge
-
+Directory name squatting / Name squatting каталогов / Low / Низкий / src/utils.py/ legitimately created breaks future file writes; skill documents the anti-pattern; owner sees the path in the approval diff. / Легитимно созданный src/utils.py/ ломает будущие записи; анти-паттерн в скилле; путь виден владельцу в диффе подтверждения. 
 Be honest about limitations / Будьте честны об ограничениях:
 
     Owner-level threats / Угрозы уровня владельца: rootkits, hardware keyloggers, compromised OS accounts. / Руткиты, аппаратные кейлоггеры, скомпрометированные учётные записи.
@@ -190,14 +230,16 @@ DO NOT open public GitHub issues for vulnerabilities. / НЕ открывайт�
 Contact / Контакт: see GitHub profile OR use GitHub Private Vulnerability Reporting.
 
 Response time / Время ответа: up to 48 hours / до 48 часов. Credit in CHANGELOG upon fix (anonymous option available) / Благодарность в CHANGELOG (возможна анонимность).
+
 Production Hardening Checklist / Чеклист усиления
 
     Set / Установите MCP_REQUIRE_TOKEN=1 (start_server.cmd does this automatically / start_server.cmd делает это автоматически).
     Configure / Настройте config/bridge_origins.json with a strict whitelist — or keep it empty for fail-closed CORS. / со строгим белым списком — или держите пустым для fail-closed CORS.
     Minimize / Минимизируйте read_allowed roots in config/acl.yaml; keep write_allowed empty (the server is read-only anyway). / держите write_allowed пустым (сервер всё равно read-only).
-    Ensure / Убедитесь, что deny-список покрывает C:\Windows, C:\Users, C:\Program Files.
+    Ensure / Убедитесь, что deny-список покрывает C:\Windows, C:\Users, C:\Program Files, etc.
     Keep / Храните host_debug.log on a private drive. / на приватном диске.
     Restrict / Ограничьте права на .bridge_token (owner-only).
     Run / Выполните git check-ignore -v on all config files before pushing. / для всех конфигов перед пушем.
     Keep / Держите allow_auto_approve=false — write = always human gate. / — запись = всегда human gate.
-
+    Set / Установите budgets.max_dirs consciously (default 20) — each mkdir is one human approval by design.
+    Work in a sandbox copy, not the original project — see The SandboxRecommendation above. The strongest single mitigation available. /Работайте в песочнице-копии, а не в оригинале — см. Рекомендациюпесочницы выше. Самая сильная одиночная мера из всех.

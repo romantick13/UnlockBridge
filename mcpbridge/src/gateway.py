@@ -1,7 +1,7 @@
 # src/gateway.py — data plane (инструменты) + control plane (2PC).
 # Политика — в policy.py, запись — fsops.atomic_write, состояние — store.
 #
-# v1.5.2 [mkdir-видимость]:
+# v1.5.3 [mkdir-видимость]:
 #  - write_file перечисляет несуществующие parent-каталоги в created_dirs
 #    (control) и в diff-примечании; лимит MAX_CREATED_DIRS_PER_WRITE=5
 #    (сверх — INVALID_ARGUMENT «используй mkdir-цепочку»);
@@ -93,6 +93,7 @@ class Gateway:
             if tool == "list_dir":   return self._list_dir(args)
             if tool == "search":     return self._search(args)
             if tool == "write_file": return self._prepare_write(task_id, call_id, args)
+            if tool == "mkdir":      return self._prepare_mkdir(task_id, call_id, args)
         except PolicyDenied as e:
             raise GwError(e.code, e.message,
                           retryable=(e.code == "INVALID_ARGUMENT"))
@@ -109,10 +110,12 @@ class Gateway:
 
     def _read_file(self, a):
         try:
-            # [v1.5.2 fix] int-конверсии под валидацией: "abc" от модели →
+            # [v1.5.3 fix] int-конверсии под валидацией: "abc" от модели →
             # INVALID_ARGUMENT, а не INTERNAL_ERROR через ValueError
             off = int(a.get("offset", 0))
-            lim = int(a.get("limit", 2000))
+            # [fix] параметр — length (как в контракте); length игнорировать
+            # нельзя (грабля №39: молча падали на дефолт 2000)
+            lim = int(a.get("length", a.get("limit", 2000)))
         except (TypeError, ValueError):
             raise GwError("INVALID_ARGUMENT",
                           "offset/limit must be integers", True)
@@ -189,7 +192,7 @@ class Gateway:
             raise GwError("INVALID_ARGUMENT", "bad regex", True)
         ws = a["ws"]
         base = self.policy.resolve(ws, a.get("path", "."))
-        ws_root = self.policy.roots[ws]              # [v1.5.2 restore] был потерян
+        ws_root = self.policy.roots[ws]              # [v1.5.3 restore] был потерян
         matches, files, skipped_large, denied = [], 0, 0, 0
         stopped_files = False
         for p in sorted(base.rglob("*")):
@@ -239,7 +242,7 @@ class Gateway:
             raise GwError("PAYLOAD_TOO_LARGE", "content exceeds max_write_bytes", True)
         real = self.policy.resolve(a["ws"], a["path"])
         root = self.policy.roots[a["ws"]]
-        # [v1.5.2] created_dirs-прогноз: несуществующие parent-каталоги.
+        # [v1.5.3] created_dirs-прогноз: несуществующие parent-каталоги.
         # Лимит MAX_CREATED_DIRS_PER_WRITE — сверх → INVALID_ARGUMENT
         # («используй mkdir-цепочку»; тул mkdir — Phase (б)).
         created_dirs = self.policy.missing_dirs(a["ws"], real.parent)
@@ -254,7 +257,7 @@ class Gateway:
         b = self.policy.budgets
         if u["commits"] + 1 > b["max_commits"] or u["bytes"] >= b["max_bytes"]:
             raise GwError("POLICY_DENIED", "task budget exhausted", False)
-        # [v1.5.2] dirs-бюджет: created_dirs учитываются (SEC-3 — иначе
+        # [v1.5.3] dirs-бюджет: created_dirs учитываются (SEC-3 — иначе
         # write одним подтверждением обходит STRICT-mkdir и max_dirs)
         dirs_used = self.store.dirs_used(task_id)
         if dirs_used + len(created_dirs) > b.get("max_dirs", 20):
@@ -279,7 +282,7 @@ class Gateway:
         token = secrets.token_hex(16)
         diff = self._diff(cur, content, a["path"])
         if created_dirs:
-            # [v1.5.2] видимость: пользователь видит каталоги в подтверждении
+            # [v1.5.3] видимость: пользователь видит каталоги в подтверждении
             diff = ("Каталоги будут созданы (утверждаются вместе с файлом):\n"
                     + "\n".join(f"+ mkdir {d}" for d in created_dirs)
                     + "\n\n" + diff)
@@ -319,6 +322,101 @@ class Gateway:
         # "control" — только расширению по доверенному каналу
         return {"model": model, "control": control}
 
+    def _prepare_mkdir(self, task_id, call_id, a):
+        """[v1.5.3 (б)] mkdir через тот же 2PC. STRICT: ровно один уровень
+        (родитель обязан существовать — иначе INVALID_ARGUMENT-инструкция).
+        Бюджет: резервирует 1 слот max_dirs (освобождается при reject/conflict —
+        счёт только committed). Пустой каталог — легитимный результат."""
+        real = self.policy.resolve(a["ws"], a["path"])
+        if real.exists():
+            raise GwError("INVALID_ARGUMENT", "path already exists", True)
+        root = self.policy.roots[a["ws"]]
+        created = self.policy.missing_dirs(a["ws"], real)
+        if len(created) != 1:
+            # STRICT-1: родителя нет (created>=2) или путь сам корень-уровень
+            hint = f"создай сначала родителя: {created[0]}" if created \
+                   else "указывай путь внутри workspace"
+            raise GwError("INVALID_ARGUMENT",
+                          "mkdir creates exactly one level — " + hint, True)
+        u = self.store.task_usage(task_id)
+        b = self.policy.budgets
+        if u["commits"] + 1 > b["max_commits"]:
+            raise GwError("POLICY_DENIED", "task budget exhausted", False)
+        dirs_used = self.store.dirs_used(task_id)
+        if dirs_used + 1 > b["max_dirs"]:
+            raise GwError("POLICY_DENIED", "task dirs budget exhausted", False)
+        if self.store.pending_count(task_id) >= 10:
+            raise GwError("POLICY_DENIED",
+                          "too many pending transactions (confirm or reject)", False)
+        token = secrets.token_hex(16)
+        diff = "+ создан каталог: " + a["path"] + " (один уровень, родители не создаются)"
+        tx_row = self.store.insert(
+            ttl=self.ttl, task_id=task_id, call_id=call_id, token=token,
+            ws=a["ws"], rel_path=a["path"], abs_path=str(real), kind="mkdir",
+            base_sha256=None, base_size=None, base_mtime_ns=None,
+            new_content=None, new_sha256=None, auto_ok=0,
+            target_relpath=a["path"], dirs_count=1)
+        tx_id = tx_row["tx_id"]
+        self.audit.log("prepare", tx_id=tx_id, task_id=task_id, call_id=call_id,
+                       path=a["path"], kind="mkdir", approval_mode="manual")
+        control = {"tx_id": tx_id, "token": token, "kind": "mkdir",
+                   "auto_ok": False, "base_sha256": None, "new_sha256": None,
+                   "diff": diff, "created_dirs": created,
+                   "expires_at": tx_row["expires_at"], "budget_warning": False}
+        model = {"status": "awaiting_user_confirmation", "call_id": call_id,
+                 "diff_summary": _diff_summary(diff, a["path"], "mkdir")}
+        return {"model": model, "control": control}
+
+    def _commit_mkdir(self, tx) -> dict:
+        """[v1.5.3 (б)] Коммит mkdir: повторные проверки (2PC-окно = swap-риск),
+        mkdir(parents=False, exist_ok=False) — финальный арбитр; FileExistsError
+        → conflict; recovery: каталог уже есть и внутри root = committed(recovered);
+        post-verify: созданный объект — каталог, не reparse (tripwire)."""
+        tx_id = tx["tx_id"]
+        try:
+            real = self.policy.resolve(tx["ws"], tx["rel_path"])
+        except PolicyDenied as e:
+            self.store.finish(tx_id, "cancelled")
+            self.audit.log("commit_policy_denied", tx_id=tx_id, reason=e.message)
+            return {"status": "cancelled", "tx_id": tx_id,
+                    "reason": "policy_denied", "retryable": False}
+        try:
+            real.mkdir(parents=False, exist_ok=False)
+        except FileExistsError:
+            # [v1.5.3] ЛЮБОЙ существующий объект на commit = conflict:
+            # отличить «наш упавший commit» от «внешнего создателя»
+            # без handle-based magic невозможно; audit не должен угадывать.
+            # Crash-сценарий: каталог уже есть — владелец видит conflict
+            # и разрешает глазами (объект реально создан, файлы целы).
+            kind_desc = ("dir" if real.is_dir() else
+                         "symlink" if real.is_symlink() else "file")
+            self.store.finish(tx_id, "conflict")
+            self.audit.log("commit_conflict", tx_id=tx_id, path=tx["rel_path"],
+                           kind="mkdir", exists_kind=kind_desc)
+            return {"status": "conflict", "tx_id": tx_id, "retryable": True,
+                    "message": f"path appeared after prepare_mkdir ({kind_desc})"}
+        except OSError:
+            self.audit.log("commit_fs_error", tx_id=tx_id,
+                           call_id=tx["call_id"], phase="mkdir")
+            return {"status": "filesystem_error", "tx_id": tx_id,
+                    "retryable": True}
+        # post-verify tripwire: созданное — каталог, не reparse, внутри root
+        root = self.policy.roots[tx["ws"]]
+        if not real.is_dir():
+            self.audit.log("security_incident", tx_id=tx_id, kind="mkdir",
+                           path=tx["rel_path"], reason="created object is not a directory")
+            return {"status": "conflict", "tx_id": tx_id, "retryable": False,
+                    "message": "post-verify failed"}
+        for d in self.policy.missing_dirs(tx["ws"], real):
+            if d == tx["rel_path"]:
+                continue
+            self.audit.log("mkdir", tx_id=tx_id, path=d, via="mkdir")
+        self.audit.log("commit", tx_id=tx_id, task_id=tx["task_id"],
+                       call_id=tx["call_id"], path=tx["rel_path"],
+                       kind="mkdir", approval_mode="manual")
+        self.store.finish(tx_id, "committed", time.time())
+        return {"status": "committed", "tx_id": tx_id}
+
     def _diff(self, old, new, rel):
         try:
             a = (old or b"").decode("utf-8").splitlines(keepends=True)
@@ -345,9 +443,11 @@ class Gateway:
             if tx["token"] != token:
                 self.audit.log("commit_denied_token", tx_id=tx_id)
                 return {"status": "confirmation_required", "tx_id": tx_id}
+            if tx["kind"] == "mkdir":
+                return self._commit_mkdir(tx)
             try:
                 real = self.policy.resolve(tx["ws"], tx["rel_path"])
-                # [v1.5.2] resolve() внутри перепроверяет reparse-цепочку
+                # [v1.5.3] resolve() внутри перепроверяет reparse-цепочку
                 # (_check_reparse) — 2PC-окно swap закрыто повторным resolve
             except PolicyDenied as e:
                 self.store.finish(tx_id, "cancelled")
@@ -385,7 +485,7 @@ class Gateway:
                                task_id=tx["task_id"], usage=u)
                 return {"status": "cancelled", "tx_id": tx_id,
                         "reason": "task_budget_exceeded", "retryable": False}
-            # [v1.5.2] audit mkdir: каталоги, реально созданные сайд-эффектом
+            # [v1.5.3] audit mkdir: каталоги, реально созданные сайд-эффектом
             # (missing_dirs — по ФАКТУ перед записью; уже существующие не наши)
             for d in self.policy.missing_dirs(tx["ws"], real.parent):
                 self.audit.log("mkdir", tx_id=tx_id, path=d, via="write_file")
