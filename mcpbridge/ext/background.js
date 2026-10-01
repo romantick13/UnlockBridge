@@ -625,6 +625,59 @@ browser.runtime.onMessage.addListener(async (m, sender) => {
     };
   }
 
+  if (m.cmd === "insert_nonce") {
+    if (fromPage) {
+      return Promise.reject(new Error("insert_nonce — только из popup"));
+    }
+
+    let tab = null;
+    try {
+      // [fix] ищем вкладку чата НЕЗАВИСИМО от фокуса: DevTools/about:debugging
+      // может перехватить "current window", и popup выберет не ту вкладку.
+      // Берём последнюю вкладку chat.z.ai из всех окон.
+      const chatTabs = await browser.tabs.query({ url: "https://chat.z.ai/*" });
+      tab = chatTabs && chatTabs.length ? chatTabs[chatTabs.length - 1] : tab;
+      // [diag] что реально выбрал query при нажатии кнопки
+      console.log("[insert_nonce] active tab:", tab ? {
+        id: tab.id, url: (tab.url || "").slice(0, 80),
+        title: (tab.title || "").slice(0, 60),
+        windowId: tab.windowId
+      } : "NO TAB");
+      console.log("[insert_nonce] all tabs:", JSON.stringify(
+        (await browser.tabs.query({})).map(t => ({
+          id: t.id, active: t.active,
+          url: (t.url || "").slice(0, 60)
+        })), null, 1));
+      if (!tab || !tab.url) {
+        return { ok: false, reason: "no_active_tab", message: "нет активной вкладки" };
+      }
+      if (!pageOriginOk({ url: tab.url })) {
+        return { ok: false, reason: "site_not_supported",
+                 message: "сайт не поддержан адаптером", host: safeHost(tab.url) };
+      }
+    } catch (e) {
+      return { ok: false, reason: "exception",
+               message: e && e.message ? e.message : String(e) };
+    }
+
+    const nonceText =
+      "Новый nonce сессии: " + (currentNonce || "") + "\n" +
+      "Продолжай работу с этим nonce во всех вызовах (замени им nonce в " +
+      "контракте). Предыдущий nonce недействителен.";
+
+    try {
+      await browser.tabs.sendMessage(tab.id, {
+        type: "insert_nonce",
+        text: nonceText,
+      });
+      return { ok: true, host: safeHost(tab.url) };
+    } catch (e) {
+      return { ok: false, reason: "content_script_unreachable",
+               message: (e && e.message ? e.message : String(e)) +
+                 " — перезагрузи вкладку чата" };
+    }
+  }
+
   if (m.cmd === "insert_skill") {
     if (fromPage) {
       return Promise.reject(new Error("insert_skill — только из popup"));
@@ -634,9 +687,10 @@ browser.runtime.onMessage.addListener(async (m, sender) => {
     let host = "unknown";
 
     try {
-      const tabs = await browser.tabs.query({ active: true, currentWindow: true });
-      tab = tabs && tabs[0];
-
+      const chatTabs = await browser.tabs.query({ url: "https://chat.z.ai/*" });
+      if (chatTabs && chatTabs.length) {
+        tab = chatTabs[chatTabs.length - 1];
+      }
       if (!tab || !tab.url) {
         return {
           ok: false,

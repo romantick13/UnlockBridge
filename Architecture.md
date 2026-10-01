@@ -1,27 +1,76 @@
-🔐 UnlockBridge — Architecture
+# 🔐 UnlockBridge — Architecture
 
-UnlockBridge — human-gated local tools for browser AI. The model proposes; the human disposes.
+UnlockBridge provides human-gated local tools to a browser-based AI chat.
 
-Current version: v1.5 (routing guard, read-only MCP server, config limits, full trace).
+The model proposes; the human decides.
 
-1. Purpose
+> **Current tested integration:** `chat.z.ai` using GLM.  
+> UnlockBridge does not claim compatibility with DeepSeek, Perplexity, Claude.ai,
+> or other browser chat websites until a dedicated DOM adapter has been implemented
+> and tested for that site.
 
-A bridge between browser-based AI assistants (GLM, DeepSeek, Perplexity — browser-based chats without API keys) and local MCP-compatible servers. Gives AI access to local tools — file reading/writing, directory listing, search — with multi-layer protection against untrusted models.
+Current version: v1.5 — routing guard, read-only MCP server, configuration
+limits, and end-to-end call tracing.
 
-Core principle: The model is an untrusted planner. Prompts are not security. All privileges are separated between independent components; every write goes through a human gate; every decision is recorded.
+**Security context**
 
-Product contract:
+The design is informed by multiple, distinct MCP risk classes:
 
-    Reads — minimal protection (allowlist + deny-lists + policy guard): fast and simple.
-    Writes — always the full human gate, nine independent layers (see §5).
-    We are a lock, not a nanny: quality of model-written code is the owner's responsibility.
+- Filesystem-boundary failures, such as CVE-2025-68143 in `mcp-server-git`,
+  where `git_init` accepted arbitrary filesystem paths before the tool was
+  removed.
+- Indirect prompt-injection and data-exfiltration flows, such as the GitHub MCP
+  scenario demonstrated by Invariant Labs, where malicious issue content could
+  influence an agent with access to private repository data.
 
-2. System Diagram
+These incidents are examples of different threat classes; they are not claimed
+to be the same vulnerability or exploit chain.
 
+
+## 1. Purpose
+
+UnlockBridge is a bridge between an untrusted browser-based AI chat and local,
+MCP-compatible tools.
+
+The currently tested browser integration is `chat.z.ai` with GLM. Browser chats
+from other providers are not automatically compatible: each website requires a
+dedicated DOM adapter because message structure, streaming behavior, rendering,
+and composer delivery differ by site.
+
+UnlockBridge gives a browser-based model controlled access to local tools for:
+
+- Reading files.
+- Listing directories.
+- Searching workspace content.
+- Proposing file writes that require explicit human approval.
+
+It is designed for browser chats that do not require an API key. It does not
+provide a model, grant trust to the browser chat, or make an untested website
+adapter supported.
+
+### Core principle
+
+The model is an untrusted planner. Prompts are not security boundaries.
+Privileges are separated across independent components; every write passes
+through a human gate, and every decision is recorded.
+
+### Product contract
+
+- **Reads:** workspace allowlist, deny-lists, and policy checks.
+- **Writes:** a human gate by default, enforced by nine independent layers;
+  see §5.
+- **Code quality:** UnlockBridge is a lock, not a nanny. The project owner is
+  responsible for reviewing, testing, and accepting model-proposed code.
+
+## 2. System Diagram
+
+```text
 ┌─────────────────────────────────────────────────────────────┐
-│ BROWSER AI (GLM @ chat.z.ai / DeepSeek / Perplexity —       │
-│              browser-based chats via adapter, no API keys)  │
+│ BROWSER AI CHAT — UNTRUSTED                                 │
 │                                                             │
+│ Tested integration: chat.z.ai / GLM                         │
+│ Other websites require a dedicated tested DOM adapter       │
+│                                                             │                                                            │
 │  Writes: [mcp-call] {pretty json} [/mcp-call]               │
 │  Reads:  [tool-result call_id=…] … <<<BEGIN DATA>>> …       │
 │          <<<END DATA>>>                                     │
@@ -43,7 +92,8 @@ Product contract:
 │    - TRACE: S1-scan/S1-parse/S2-exec/S8-back/S10-prefill    │
 │      → ring buffer (300) in background, dump: _dumpTrace()  │
 │                                                             │
-│  adapters/parser.js (shared for all sites)                  │
+│  adapters/parser.js (shared protocol parser)                │
+│    - Site-specific DOM adapters are separate                │
 │    - STRICT: exactly one block, nothing after               │
 │    - Two formats: [mcp-call] (markdown-safe) + ```mcp-call  │
 │    - unterminated → wait for streaming end                  │
@@ -72,9 +122,10 @@ Product contract:
 │                                                             │
 │  host.py — orchestrator + ROUTING GUARD                     │
 │    - Gateway tools FIRST (policy always wins)               │
-│    - Proxy tools: canonical name check (a-z0-9, ≤64),       │
-│      readOnlyHint MUST be true, write-hint names denied —   │
-│      checked at connect AND at every call                   │
+│    - Proxy: trusted server manifest only; canonical name,   │
+│      allowlist if set, readOnlyHint=true, deny write names  │
+│    - `readOnlyHint` is defense-in-depth, not sole trust     │
+│      decision; checks run at connect and every call         │
 │    - mcp_expected_tools whitelist (if configured)           │
 │    - Background worker: connect w/ retry (config) +         │
 │      watchdog; cleanup thread for expired-tx                │
@@ -92,8 +143,8 @@ Product contract:
 │    - Workspace allowlist (user projects)                    │
 │    - Win32: RESERVED names, trailing dots, ::$DATA          │
 │    - Junction/symlink: fail-fast on root, reject inside     │
-│    - allow_auto_approve: default FALSE (contract: write     │
-│      = always human gate)                                   │
+│    - allow_auto_approve: default FALSE; enabling it disables│
+│      the normal human gate; isolated test data only         │
 │                                                             │
 │  store.py — SQLite (WAL, FULL sync, busy_timeout 10s)       │
 │    - tx: prepared→committed/rejected/conflict/expired       │
@@ -113,6 +164,8 @@ Product contract:
 │  Tools: read_file (+offset/length), read_many (batch ≤10,   │
 │          ≤1 MiB budget, absolute workspace_root)            │
 │  ALL tools carry annotations: {readOnlyHint: true}          │
+│  `readOnlyHint` is defense-in-depth metadata; trust also    │
+│  depends on the expected local server manifest and policy   │
 │  write tools: NONE — writes only via the bridge (human      │
 │  gate); even direct MCP clients cannot write                │
 │                                                             │
@@ -124,45 +177,57 @@ Product contract:
 │       all — no drive-by cross-origin reads)                 │
 │  Auth: Bearer (MCP_REQUIRE_TOKEN=1), 256-bit token          │
 └─────────────────────────────────────────────────────────────┘
-
+```
 
 ---
 
-## 3. Data Flow (Lifecycle of a Call)
+## 3. Data Flow: Lifecycle of a Call
 
-1. User inserts the contract (skill.md with live nonce) into the chat and sets a task.
-2. Model outputs a three-line `[mcp-call] {json} [/mcp-call]` block.
-3. content.js catches the CLOSED block after text stabilization (2 s silence on cleaned text; thinking-chain excluded; one-shot forced parse after 90 s).
-4. Strict parser: exactly one block, valid JSON, required fields, `args` object.
-5. background.js: origin check → rate limits → nonce check → duplicate check → send via native messaging.
-6. Host routing:
-   - gateway tools (`read_file`, `write_file`, `stat`, `list_dir`, `search`) → gateway;
-   - whitelisted read-only server tools → MCP proxy (third guard check against the stored manifest);
-   - everything else → denied.
-7. For reads: immediate result. For `write_file`: **2PC**:
-   - a) `prepare_write`: budget pre-check → snapshot (base_sha256, mtime) → diff → tx `prepared`;
-   - b) model receives `awaiting_user_confirmation` (no token, no tx_id);
-   - c) popup shows the diff; user clicks Apply or Reject;
-   - d) `control_commit`: hash-triage (`cur==base` → write; `cur==new` → recovery; `cur!=base` → conflict) → atomic write; or `control_reject`;
-   - e) model receives `committed` / `conflict` / `rejected_by_user`.
-8. Result is pre-filled into the chat input — user presses Send manually.
-9. Model reads the result → next call or final answer.
+1. The user inserts the contract — `skill.md` with a live nonce — into the chat
+   and sets a task.
+2. The model outputs a three-line `[mcp-call] {json} [/mcp-call]` block.
+3. `content.js`, for the currently supported chat site, observes the response,
+   waits for stabilization of cleaned text, and extracts a closed candidate block.
+   The thinking chain is excluded; parsing starts after 2 seconds of silence,
+   with one forced parse attempt after 90 seconds.
+4. The strict parser accepts exactly one complete block with valid JSON, required
+   fields, and an `args` object. Unterminated blocks wait for the streaming end;
+   malformed JSON, multiple blocks, or missing fields are rejected.
+5. `background.js` performs origin validation, rate-limit checks, nonce validation,
+   duplicate detection, and sends the request through Native Messaging.
+6. The host routes the request:
+   - Gateway tools: `read_file`, `write_file`, `mkdir`, `stat`, `list_dir`,
+     and `search`.
+   - Whitelisted read-only server tools: MCP proxy, with a further guard check
+     against the stored server manifest.
+   - Everything else: denied.
+7. Reads return immediately. `write_file` uses **2PC**:
+   - `prepare_write`: budget pre-check → snapshot (`base_sha256`, `mtime`) →
+     diff → transaction becomes `prepared`.
+   - The model receives `awaiting_user_confirmation`, without a token or `tx_id`.
+   - The popup displays the diff; the user chooses Apply or Reject.
+   - `control_commit`: hash triage (`cur==base` → write; `cur==new` → recovery;
+     `cur!=base` → conflict) and atomic write; or `control_reject`.
+   - The model receives `committed`, `conflict`, or `rejected_by_user`.
+8. The result is prefilled into the chat input; the user manually presses Send.
+9. The model receives the result and either makes a next call or produces a final answer.
 
-Every stage leaves a trace event (S1…S10 extension-side, S4…S7 host-side) in the ring buffer — a hung call always shows exactly where it stopped.
+Every stage emits a trace event — S1…S10 extension-side and S4…S7 host-side —
+to the ring buffer. A hung call therefore shows the exact stage at which it stopped.
 
 ---
 
 ## 4. Trust Boundaries
 
 | Component | Status | Capabilities |
-|---|---|---|
-| Chat page (z.ai etc.) | UNTRUSTED | Display text only |
-| Model (GLM/…) | UNTRUSTED | Write text blocks; read results |
-| content.js | Semi-trusted | Parse DOM, deliver to background |
-| background.js | TRUSTED | Port, tokens, budgets, routing |
-| Popup | TRUSTED | Confirmations, contract insert |
-| Python host | TRUSTED | Filesystem (via gateway/policy), MCP proxy |
-| MCP server | TRUSTED | Read-only disk access under its own ACL |
+|-----------------------|--------------|--------------------------------------------|
+| Chat page (z.ai etc.) | UNTRUSTED    | Display text only                          |
+| Model (GLM/…)         | UNTRUSTED    | Write text blocks; read results            |
+| content.js            | Semi-trusted | Parse DOM, deliver to background           |
+| background.js         | TRUSTED      | Port, tokens, budgets, routing             |
+| Popup                 | TRUSTED      | Confirmations, contract insert             |
+| Python host           | TRUSTED      | Filesystem (via gateway/policy), MCP proxy |
+| MCP server            | TRUSTED      | Read-only disk access under its own ACL    |
 
 **Key insight:** the model never sees the commit token or tx_id. The page sees nothing from background. Page-JS has no access to `browser.*` (isolated world). The model cannot approve its own write — the approve path lives in the trusted popup only.
 
@@ -202,15 +267,29 @@ Every stage leaves a trace event (S1…S10 extension-side, S4…S7 host-side) in
 
 **Against workspace escape**
 
-- Policy guard: only relative paths inside a workspace; `:` and `./..` components rejected before ACL.
-- Live proof: absolute path and `../`-traversal attempts were both blocked, and the model documented the refusal.
+- Gateway tools accept only relative paths inside a named workspace. Absolute
+  paths, drive prefixes, `..` components, ADS syntax, and disallowed Win32
+  path forms are rejected before ACL or filesystem access.
+- `read_many` is the sole exception: it accepts an absolute `workspace_root`
+  only when it exactly matches a configured approved workspace root. Arbitrary
+  absolute paths are denied.
+- Live proof: absolute-path and `../` traversal attempts were both blocked, and
+  the model documented the refusal.
 
-**Against routing hijack (writes past the gate)**
+**Against routing hijack**
 
-- Server is read-only: no write tools exist on it at all.
-- Routing guard: canonical-name check + write-hint regex + mandatory `readOnlyHint`, evaluated at connect **and** at every call.
-- `mcp_expected_tools` whitelist (optional, config).
-- Regression test: reordering route branches is caught by the test suite.
+- The MCP server is read-only: it exposes no write tools, so even direct MCP
+  clients cannot write through it.
+- The routing guard permits proxying only for tools in the trusted local server
+  manifest. It enforces a canonical name (`[a-z0-9]`, max 64 characters),
+  denies write-like names, requires `readOnlyHint=true`, and rechecks these
+  conditions at connection time and for every call.
+- When configured, `mcp_expected_tools` is an additional explicit allowlist.
+- `readOnlyHint` is defense-in-depth metadata, not the sole trust decision.
+  The trusted local server identity and the stored manifest/allowlist are also
+  required.
+- A regression test catches route-branch reordering that could send a
+  write-like operation around the gateway.
 
 **Against replay & duplicates**
 
@@ -231,12 +310,23 @@ Every stage leaves a trace event (S1…S10 extension-side, S4…S7 host-side) in
 - Ring buffer (300 events) survives crashes; dump via `__dumpTrace()`.
 - host_debug.log: lifecycle of every call, config limits at start, thread crashes (threading.excepthook).
 
+**Auto-approval exception**
+
+- `allow_auto_approve=false` is the default and the recommended production setting.
+- Enabling `allow_auto_approve=true` explicitly weakens the main product
+  contract: a write may proceed without interactive human review.
+- This mode is for isolated automated tests with disposable data only, not for
+  real projects or untrusted browser models.
+
+
+
 ---
 
 ## 6. Call Protocol (Brief)
 
 Request (Model → Bridge):
 
+```text
 [mcp-call]
 {
   "nonce": "hex16",
@@ -246,69 +336,82 @@ Request (Model → Bridge):
   "args": { … }
 }
 [/mcp-call]
-
+```
 
 Response (Bridge → Model):
 
+```text
 [tool-result call_id=call-N]
 status: ok
 tool: … · path: …
 <<<BEGIN DATA>>>
 …content…
 <<<END DATA>>>
+```
 
 
 **Tools:**
 
-| Tool | Route | Notes |
-|---|---|---|
-| `read_file` | gateway | single read; `offset`/`length` in bytes for files >2 MiB |
-| `list_dir` | gateway | deny-filtered listing |
-| `stat` | gateway | size, mtime_ns, sha256, binary sniff |
-| `search` | gateway | regex with ReDoS guard |
-| `write_file` | gateway | **full replacement only**, 2PC, human gate |
-| `read_many` | server (read-only) | batch ≤10 files, ≤1 MiB budget, absolute `workspace_root` required |
+| Tool         | Route              | Notes                                                              |
+|--------------|--------------------|--------------------------------------------------------------------|
+| `read_file`  | gateway            | single read; `offset`/`length` in bytes for files >2 MiB           |
+| `list_dir`   | gateway            | deny-filtered listing                                              | 
+| `stat`       | gateway            | size, mtime_ns, sha256, binary sniff                               |
+| `search`     | gateway            | regex with ReDoS guard                                             |
+| `write_file` | gateway            | **full replacement only**, 2PC, human gate                         |
+| `read_many`  | server (read-only) | batch ≤10 files, ≤1 MiB budget, absolute `workspace_root` required |
+| `mkdir`      | gateway            | creates one directory level; human gate and task budgets apply     |
 
 Format note: `[mcp-call]` brackets instead of triple backticks — backticks disappear during markdown rendering/copying; brackets survive both. Pretty (multi-line) JSON is the canonical block form.
+
+`read_many` is the sole exception to the relative-path rule: it accepts an absolute `workspace_root` only to identify a configured and allowed workspace.
+The supplied value must exactly match an approved workspace root; it is not a general-purpose absolute filesystem path.
 
 ---
 
 ## 7. Errors & Model Reaction
 
-| Code | Retryable | Model reaction |
-|---|---|---|
-| INVALID_ARGUMENT | Yes, once | Fix args, repeat |
-| PAYLOAD_TOO_LARGE | Yes | Reduce limit / read in parts |
-| POLICY_DENIED | No | Change plan |
-| REJECTED_BY_USER | No | Change plan |
-| CONFLICT | Yes | Re-read file, new prepare |
-| EXPIRED | Yes | New prepare |
-| MCP_TIMEOUT / MCP_UNAVAILABLE | Yes | Repeat later |
-| transport_lost | — | Tell owner to check the bridge |
+| Code                          | Retryable | Model reaction                 |
+|-------------------------------|-----------|--------------------------------|
+| INVALID_ARGUMENT              | Yes, once | Fix args, repeat               |
+| PAYLOAD_TOO_LARGE             | Yes       | Reduce limit / read in parts   |
+| POLICY_DENIED                 | No        | Change plan                    | 
+| REJECTED_BY_USER              | No        | Change plan                    |
+| CONFLICT                      | Yes       | Re-read file, new prepare      |
+| EXPIRED                       | Yes       | New prepare                    |
+| MCP_TIMEOUT / MCP_UNAVAILABLE | Yes       | Repeat later                   |
+| transport_lost                | —         | Tell owner to check the bridge |
 
 ---
 
 ## 8. Metrics & Status
 
-- Python: ~1,900 lines (`src/`) + ~2,400 lines of tests.
-- JavaScript: ~1,500 lines (`ext/`).
-- Tests: 79 pytest (all green) + JS parser asserts.
-- Trace stages: S0–S10 across both bridge sides.
-- E2E: GLM-5.3-Flash via chat.z.ai (free tier, no API key) reads, writes, verifies (stat/sha256) and restores project files through the bridge; all writes human-approved; workspace-escape attempts blocked and documented by the model itself.
+At release v1.5:
+
+- 91 `pytest` tests passing, plus JavaScript parser assertions.
+- Trace stages: S0–S10 across the extension and Native Host.
+- The E2E scenario was tested with GLM-5.3-Flash through `chat.z.ai` using the
+  supported Firefox adapter.
+- The tested scenario reads files, proposes writes, verifies results through
+  `stat` / `sha256`, and restores project files through the bridge.
+- Every tested write required human approval. Attempts to escape the configured
+  workspace were blocked and documented by the model.
+
+Current test status and later counts are available in CI and repository test output.
 
 ---
 
-## 9. Why Not Alternatives
+## 9. Scope Compared with Alternatives
 
-| Solution                  | Why not                                                                                     |
-|---------------------------|---------------------------------------------------------------------------------------------|
-| Claude Code / Copilot     | Paid subscription; doesn't work with free browser chats                                     |
-| WebBrain / Vessel / Comet | "External agent controls the browser" — opposite direction                                  |
-| Full MCP SDK servers      | Require Docker/Python stack; we are a GUI app with browser AI                               |
-| Direct MCP write servers  | No human gate — violates the core contract (see CVE-2025-68143/44/45, GitHub MCP data heist)|
-| Docker-required stacks    | UnlockBridge is lightweight, local, no Docker needed                                        |
+| Category                 | UnlockBridge distinction                                                                                          |
+|--------------------------|-------------------------------------------------------------------------------------------------------------------|
+| IDE coding agents        | UnlockBridge is a browser-chat bridge with a separate local human gate; it is not an IDE agent or model provider. |
+| Direct MCP write servers | UnlockBridge routes writes through 2PC, a reviewable diff, and explicit human approval.                           |
+| Browser-control agents   | UnlockBridge lets a browser chat propose local operations; it is not an external agent that controls the browser. |
+| Full agent platforms     | UnlockBridge targets a small local Windows + Firefox setup and does not require Docker for its own operation.     |
 
----
+This is a difference in scope and trust model, not a claim that other tools are
+inherently insecure or unsuitable.
 
 ## 10. Roadmap
 

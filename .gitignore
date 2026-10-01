@@ -23,6 +23,9 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 
+# UnlockBridge local runtime and secrets
+
+
 # ============ Рантайм-артефакты моста ============
 bridge.db
 bridge.db-wal
@@ -80,7 +83,7 @@ config-map.md
 mcpbridge/com.example.mcp_bridge.json
 
 # Optional: if you decide not to commit launcher
-# mcpbridge/run_host.cmd
+mcpbridge/run_host.cmd
 
 mcpbridge/bridge_config.json
 mcpbridge/bridge.db

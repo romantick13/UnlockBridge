@@ -1,25 +1,37 @@
 // content.js — мост реального чат-сайта и background. Режим prefill:
 // НИЧЕГО не отправляется само — tool-result кладётся в поле ввода, Send жмёшь ты.
 //
+// v1.5.3 [fix-41 + insert_nonce]:
+//  - insert_nonce перенесён в ГЛАВНЫЙ async-listener (был вставлен в
+//    не-async listener ветки no-adapter → await вне async → SyntaxError
+//    всего файла → content молча умирал: __mcpContent undefined, DEAD
+//    на sendMessage). Грабля №41: await в не-async контексте убивает
+//    весь файл; после правок JS — консоль ВКЛАДКИ первой.
+//  - insert_nonce: вставка короткого nonce-сообщения в поле ввода
+//    (заполняется background'ом: «Новый nonce сессии: …») — для случая
+//    Rotate без вставки всей простыни контракта.
+//  - duplicate-доставка: молчаливый skip (deadlock тишины, кейс Session 8)
+//    заменён доставкой ошибки модели (текст-fallback и structural обе
+//    ветки); onlyIfEmpty — не затирать текст владельца.
 // v1.4.9-content [rev-Kimi-6]: K-15a (tlog результата lost-placeholder),
-//   K-16-1 (FIFO-эвикция зафиксирована), K-16-2 (detachedLogged чистится
-//   при пересоздании rec). Вердикт Кими: «катить».
+//   K-16-1 (FIFO-эвикция), K-16-2 (detachedLogged чистится при
+//   пересоздании rec). Вердикт Кими: «катить».
 // v1.4.8 [rev-Kimi-5]: K-15 (lost: безусловный placeholder + markHandled
 //   без tail-сверки, симметрично call/invalid), K-16 (анти-спам detach).
-// v1.4.7 [rev-Kimi-4]: K-10 (no-id invalid: один prefill, без кэша, без
-//   петли), K-11 (гвард пустого снапшота → S1-node-detached), K-12
+// v1.4.7 [rev-Kimi-4]: K-10 (no-id invalid: один prefill, без кэша),
+//   K-11 (гвард пустого снапшота → S1-node-detached), K-12
 //   (beforeunload best-effort), K-13 (readClean-гвард), K-14
 //   (settleAfterDelivery общий для call/invalid).
 // v1.4.6 [rev-Kimi-3]: K-1 (normalizeResp: 2 контракта background),
 //   K-2 (scheduleRetry), K-3 (чистка undelivered на ok), K-4 (invalid
-//   под стабильным id; no-id — no-requeue), K-5 (duplicate text-fallback),
-//   K-6 (forced+call: tail-сверка перед хоронкой), K-7 (нет init-цикла
-//   по пустому кэшу), K-9 (свежий снапшот после ожидания).
+//   под стабильным id; no-id — no-requeue), K-5 (duplicate fallback),
+//   K-6 (forced+call: tail-сверка), K-7 (нет init-цикла по пустому кэшу),
+//   K-9 (свежий снапшот после ожидания).
 // v1.4.5 [rev-Kimi-2]: markHandled после доставки, oldest→newest обход,
 //   forced одноразовый, kind:none в forced не хоронится, rec.el-валидация.
 // v1.4.4: пустышки не хоронятся НИКОГДА (Svelte: id переживает смерть узла).
 // v1.4.1: TRACE S1/S8/S10 (dump: __dumpTrace), handled по стабильному id,
-//   ошибки onlyIfEmpty, duplicate-prefill подавлен.
+//   ошибки onlyIfEmpty.
 // Матрица доставки: data → безусловно; error → onlyIfEmpty + retry;
 //   delivery_lost → безусловно (последняя весть); bridge_final → безусловно.
 "use strict";
@@ -37,6 +49,14 @@
 
     browser.runtime.onMessage.addListener((m) => {
       if (m && m.type === "insert_skill") {
+        return Promise.resolve({
+          ok: false,
+          reason: "no_adapter",
+          host: location.host,
+          url: location.href,
+        });
+      }
+      if (m && m.type === "insert_nonce") {
         return Promise.resolve({
           ok: false,
           reason: "no_adapter",
@@ -282,11 +302,21 @@
         args: c.args,
       });
     } catch (e) {
-      // [K-5] Firefox messaging теряет e.code — временный текстовый
-      // fallback до структурного контракта в background (defect-11).
+      // [K-5 + v1.5.3 fix] Firefox messaging теряет e.code — fallback по
+      // тексту. duplicate: модель ДОЛЖНА получить ошибку (сменит call_id
+      // сама), юзер — след в инпуте. Молчаливый skip = deadlock тишины
+      // (живой кейс Session 8: модель ждёт, юзер ждёт, логи — DevTools).
       if (/duplicate call_id/i.test((e && e.message) || "")) {
-        tlog("S10-skip", c.call_id, { reason: "duplicate (text-fallback)" });
-        return "ok";
+        tlog("S10-duplicate", c.call_id, { reason: "duplicate — delivering" });
+        return await deliverResult(
+          c.call_id,
+          errorResultText(c.call_id, {
+            code: "INVALID_ARGUMENT",
+            message: "duplicate call_id — use the next call_id in sequence",
+            retryable: true,
+          }),
+          "error"
+        );
       }
       const err = {
         code: "TRANSPORT",
@@ -299,13 +329,17 @@
     const n = normalizeResp(resp);
 
     if (n.kind === "error") {
-      // [K-5] structural duplicate (на будущее): тот же fallback.
+      // [K-5 + v1.5.3 fix] structural duplicate: доставляем модели.
       if (
         n.error.code === "INVALID_ARGUMENT" &&
         /duplicate/i.test(n.error.message || "")
       ) {
-        tlog("S10-skip", c.call_id, { reason: "duplicate (structural)" });
-        return "ok";
+        tlog("S10-duplicate", c.call_id, { reason: "duplicate (structural) — delivering" });
+        return await deliverResult(
+          c.call_id,
+          errorResultText(c.call_id, n.error),
+          "error"
+        );
       }
       tlog("S8-back", c.call_id, { error: n.error.code, message: n.error.message });
       return await deliverResult(
@@ -516,6 +550,42 @@
   });
 
   browser.runtime.onMessage.addListener(async (m) => {
+    // [v1.5.3] insert_nonce: короткое nonce-сообщение в поле ввода
+    // (Rotate без вставки простыни контракта). ЖИВЁТ В ASYNC-LISTENER:
+    // await здесь легален (грабля №41 — не переносить в не-async!).
+    if (m && m.type === "insert_nonce") {
+      try {
+        const selector = inputSelector();
+        const box = document.querySelector(selector);
+        const text = typeof m.text === "string" ? m.text : "";
+
+        tlog("S10-nonce", "-", { selector, ok: !!box && !!text.trim() });
+
+        if (!box) {
+          return { ok: false, reason: "no_input_box", selector, host: location.host };
+        }
+        if (!text.trim()) {
+          return { ok: false, reason: "empty_text", host: location.host };
+        }
+
+        const ok = await adapter.prefill(text);
+
+        tlog("S10-nonce", "-", { ok, reason: ok ? "inserted" : "prefill_failed" });
+
+        return {
+          ok,
+          reason: ok ? "inserted" : "prefill_failed",
+          host: location.host,
+          textLength: text.length,
+        };
+      } catch (e) {
+        tlog("S10-nonce", "-", { exception: e && e.message });
+        return { ok: false, reason: "exception",
+                 message: e && e.message ? e.message : String(e),
+                 host: location.host };
+      }
+    }
+
     if (m && m.type === "bridge_final") {
       tlog("S9-final", m.call_id, { status: m.status, reason: m.reason || null });
       await adapter.prefill(

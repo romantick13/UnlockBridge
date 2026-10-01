@@ -214,5 +214,34 @@ $("rotateNonce").addEventListener("click", async () => {
   refresh();
 });
 
+ $("insertNonce").addEventListener("click", async () => {
+  $("out").textContent = "вставляю nonce…";
+
+  try {
+    const s = await browser.runtime.sendMessage({ cmd: "status" });
+    if (!s.nonce) {
+      $("out").textContent = "nonce не задан";
+      return;
+    }
+
+    const r = await browser.runtime.sendMessage({
+      cmd: "insert_nonce",
+      nonce: s.nonce,
+    });
+
+    if (r && r.ok) {
+      $("out").textContent =
+        "Новый nonce вставлен в чат (" + (r.host || "активный чат") +
+        ") — жми Send";
+    } else {
+      $("out").textContent =
+        "Не вставлено: " + ((r && r.reason) || "неизвестно") +
+        ((r && r.message) ? "\n" + r.message : "");
+    }
+  } catch (e) {
+    $("out").textContent = "ERROR: " + (e && e.message ? e.message : String(e));
+  }
+});
+
 refresh();
 setInterval(refresh, 1000);
